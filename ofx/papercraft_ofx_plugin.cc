@@ -896,6 +896,26 @@ constexpr std::size_t kCutoutSourceModeIndex =
 static_assert(kCutoutSourceModeIndex < std::size(kCutoutParamSpecs),
               "sourceMode is missing from kCutoutParamSpecs");
 
+// Indices of the transition parameters read on their own by HandleIsIdentity()
+// and HandleGetRegionsOfInterest() so those per-frame queries avoid reading
+// all 25 transition controls.
+constexpr std::size_t kFoldProgressIndex = FindParamIndex(
+    kFoldTransitionParamSpecs, kOfxImageEffectTransitionParamName);
+constexpr std::size_t kFoldActionIndex =
+    FindParamIndex(kFoldTransitionParamSpecs, "foldAction");
+constexpr std::size_t kFoldStopMotionIndex =
+    FindParamIndex(kFoldTransitionParamSpecs, "enableStopMotion");
+constexpr std::size_t kFoldStopMotionStepsIndex =
+    FindParamIndex(kFoldTransitionParamSpecs, "stopMotionSteps");
+static_assert(kFoldProgressIndex < std::size(kFoldTransitionParamSpecs),
+              "Transition progress is missing from kFoldTransitionParamSpecs");
+static_assert(kFoldActionIndex < std::size(kFoldTransitionParamSpecs),
+              "foldAction is missing from kFoldTransitionParamSpecs");
+static_assert(kFoldStopMotionIndex < std::size(kFoldTransitionParamSpecs),
+              "enableStopMotion is missing from kFoldTransitionParamSpecs");
+static_assert(kFoldStopMotionStepsIndex < std::size(kFoldTransitionParamSpecs),
+              "stopMotionSteps is missing from kFoldTransitionParamSpecs");
+
 // ---------------------------------------------------------------------------
 // Parameter definition.
 //
@@ -1631,6 +1651,34 @@ CutoutParams ReadCutoutParams(const HostSuites& s, const PluginInstance& inst,
   return cp;
 }
 
+// Reads only the transition parameters needed by HandleIsIdentity() and
+// HandleGetRegionsOfInterest() (progress, stop-motion stepping, and optionally
+// foldAction), avoiding 20+ host paramGetValueAtTime calls per query.
+PaperFoldTransitionParams ReadFoldTimingParams(const HostSuites& s,
+                                               const PluginInstance& inst,
+                                               OfxTime time, bool read_action) {
+  auto handle_at = [&](std::size_t idx) -> OfxParamHandle {
+    return idx < inst.params.size() ? inst.params[idx] : nullptr;
+  };
+  PaperFoldTransitionParams tp;
+  tp.progress = ReadFloatParam(
+      s, handle_at(kFoldProgressIndex), time,
+      static_cast<float>(kFoldTransitionParamSpecs[kFoldProgressIndex].def[0]));
+  tp.enable_stop_motion = ReadBoolParam(
+      s, handle_at(kFoldStopMotionIndex), time,
+      kFoldTransitionParamSpecs[kFoldStopMotionIndex].def[0] != 0.0);
+  tp.stop_motion_steps = ReadIntParam(
+      s, handle_at(kFoldStopMotionStepsIndex), time,
+      static_cast<int>(
+          kFoldTransitionParamSpecs[kFoldStopMotionStepsIndex].def[0]));
+  if (read_action) {
+    tp.fold_action = ReadIntParam(
+        s, handle_at(kFoldActionIndex), time,
+        static_cast<int>(kFoldTransitionParamSpecs[kFoldActionIndex].def[0]));
+  }
+  return tp;
+}
+
 // Builds the kernel's PaperFoldTransitionParams for frame `time` from
 // kFoldTransitionParamSpecs. `progress` is the host-animated 0..1
 // transition parameter; stop-motion quantization of it happens later in
@@ -1763,7 +1811,7 @@ OfxStatus HandleGetRegionsOfInterest(PluginRole role,
 
   if (role == PluginRole::kFoldTransition) {
     const PaperFoldTransitionParams tp =
-        ReadFoldTransitionParams(s, *inst, time);
+        ReadFoldTimingParams(s, *inst, time, /*read_action=*/true);
     const TransitionClipUse use =
         TransitionClipsUsed(tp, ComputeSteppedTransitionProgress(tp));
     request_clip(use.from, inst->source_from_clip,
@@ -1803,7 +1851,7 @@ OfxStatus HandleIsIdentity(PluginRole role, OfxImageEffectHandle effect,
   double time = 0.0;
   s.prop->propGetDouble(in_args, kOfxPropTime, 0, &time);
   const float p = ComputeSteppedTransitionProgress(
-      ReadFoldTransitionParams(s, *inst, time));
+      ReadFoldTimingParams(s, *inst, time, /*read_action=*/false));
   if (p > 0.0f && p < 1.0f) {
     return kOfxStatReplyDefault;
   }
@@ -2001,14 +2049,28 @@ OfxStatus HandleRender(PluginRole role, OfxImageEffectHandle effect,
     // enough to keep atomic contention low.
     ctx.chunk = std::max(1, total / static_cast<int>(workers * 8));
     const int num_chunks = (total + ctx.chunk - 1) / ctx.chunk;
-    // make_unique<T[]> value-initializes, so every flag starts false.
-    auto chunk_done = std::make_unique<std::atomic<bool>[]>(num_chunks);
-    ctx.chunk_done = chunk_done.get();
+    // Keep the per-chunk completion flags on the stack for typical core counts
+    // (<= 256 chunks, covering up to ~32 workers) to avoid a heap allocation
+    // on every dispatch; fall back to the heap for larger chunk counts.
+    constexpr int kStackChunks = 256;
+    std::array<std::atomic<bool>, kStackChunks> stack_done;
+    std::unique_ptr<std::atomic<bool>[]> heap_done;
+    if (num_chunks <= kStackChunks) {
+      for (int c = 0; c < num_chunks; ++c) {
+        stack_done[static_cast<std::size_t>(c)].store(
+            false, std::memory_order_relaxed);
+      }
+      ctx.chunk_done = stack_done.data();
+    } else {
+      // make_unique<T[]> value-initializes, so every flag starts false.
+      heap_done = std::make_unique<std::atomic<bool>[]>(num_chunks);
+      ctx.chunk_done = heap_done.get();
+    }
     ctx.row_fn = &row_fn;
     if (s.thread->multiThread(ParallelThreadWorker, workers, &ctx) !=
         kOfxStatOK) {
       for (int c = 0; c < num_chunks; ++c) {
-        if (chunk_done[c].load(std::memory_order_acquire)) {
+        if (ctx.chunk_done[c].load(std::memory_order_acquire)) {
           continue;
         }
         const int begin = y_start + c * ctx.chunk;

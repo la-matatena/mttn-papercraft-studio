@@ -251,17 +251,37 @@ inline void WritePixelPtr(std::uint8_t* ptr, PixelDepth depth,
   ptr[3] = static_cast<std::uint8_t>(Clamp01(color.a) * 255.0f + 0.5f);
 }
 
-// Bilinear sample of `view` at source px (px, py), treating everything
-// outside `view.bounds` as transparent black so clip edges fade over one
-// pixel instead of smearing the border. Pixel centers sit at +0.5, hence the
-// -0.5 shift. Points more than 1 px outside return transparent at once.
-// Fast path: when all four taps are inside, read them through pointer
-// offsets with no per-tap checks. It performs the same reads and Lerp calls
-// in the same order as the read_safe path, so results are bit-identical.
-RgbaColor SampleBilinearTransparentOutside(const ImageView& view, float px,
-                                           float py) {
+// Decodes only the alpha channel at `ptr` into normalized float, matching
+// ReadPixelPtr(...).a bit-for-bit. Used by matte SDF sampling when RGB is
+// unused (no chroma key, no shadow detection).
+inline float ReadAlphaPtr(const std::uint8_t* ptr, PixelDepth depth,
+                          AlphaMode alpha_mode) {
+  if (alpha_mode == AlphaMode::kOpaque) {
+    return 1.0f;
+  }
+  float a = 0.0f;
+  if (depth == PixelDepth::kFloat) {
+    std::memcpy(&a, ptr + 3 * sizeof(float), sizeof(float));
+  } else if (depth == PixelDepth::kShort) {
+    std::uint16_t raw = 0;
+    std::memcpy(&raw, ptr + 3 * sizeof(std::uint16_t), sizeof(raw));
+    a = raw * (1.0f / 65535.0f);
+  } else {
+    a = ptr[3] * (1.0f / 255.0f);
+  }
+  if (alpha_mode == AlphaMode::kUnPremultiplied) {
+    return Clamp01(a);
+  }
+  return a;
+}
+
+// Bilinear alpha sample of `view` at source px (px, py), transparent outside
+// `view.bounds`. Bit-identical to SampleBilinearTransparentOutside(...).a
+// because LerpColor interpolates alpha independently of RGB.
+float SampleAlphaBilinearTransparentOutside(const ImageView& view, float px,
+                                            float py) {
   if (!IsValidRgbaView(view)) {
-    return {};
+    return 0.0f;
   }
   const float fx1 = static_cast<float>(view.bounds.x1);
   const float fy1 = static_cast<float>(view.bounds.y1);
@@ -269,7 +289,7 @@ RgbaColor SampleBilinearTransparentOutside(const ImageView& view, float px,
   const float fy2 = static_cast<float>(view.bounds.y2);
   if (px < fx1 - 1.0f || px > fx2 + 1.0f || py < fy1 - 1.0f ||
       py > fy2 + 1.0f) {
-    return {};
+    return 0.0f;
   }
 
   const float sx = px - 0.5f;
@@ -281,30 +301,197 @@ RgbaColor SampleBilinearTransparentOutside(const ImageView& view, float px,
 
   if (x0 >= view.bounds.x1 && x0 + 1 < view.bounds.x2 && y0 >= view.bounds.y1 &&
       y0 + 1 < view.bounds.y2) {
+    if (view.alpha_mode == AlphaMode::kOpaque) {
+      return 1.0f;
+    }
     const std::ptrdiff_t px_bytes = PixelSizeBytes(view);
     const std::uint8_t* p00 = PixelConstPtr(view, x0, y0);
     const std::uint8_t* p01 = p00 + view.row_bytes;
-    return LerpColor(
-        LerpColor(ReadPixelPtr(p00, view.depth, view.alpha_mode),
-                  ReadPixelPtr(p00 + px_bytes, view.depth, view.alpha_mode),
-                  fx),
-        LerpColor(ReadPixelPtr(p01, view.depth, view.alpha_mode),
-                  ReadPixelPtr(p01 + px_bytes, view.depth, view.alpha_mode),
-                  fx),
+    return Lerp(
+        Lerp(ReadAlphaPtr(p00, view.depth, view.alpha_mode),
+             ReadAlphaPtr(p00 + px_bytes, view.depth, view.alpha_mode), fx),
+        Lerp(ReadAlphaPtr(p01, view.depth, view.alpha_mode),
+             ReadAlphaPtr(p01 + px_bytes, view.depth, view.alpha_mode), fx),
         fy);
   }
 
+  auto read_safe = [&](int ix, int iy) -> float {
+    if (ix < view.bounds.x1 || ix >= view.bounds.x2 || iy < view.bounds.y1 ||
+        iy >= view.bounds.y2) {
+      return 0.0f;
+    }
+    return ReadAlphaPtr(PixelConstPtr(view, ix, iy), view.depth,
+                        view.alpha_mode);
+  };
+
+  return Lerp(Lerp(read_safe(x0, y0), read_safe(x0 + 1, y0), fx),
+              Lerp(read_safe(x0, y0 + 1), read_safe(x0 + 1, y0 + 1), fx), fy);
+}
+
+// Compiler hints for hot/cold path splitting (keeps fast inline paths small so
+// the compiler keeps noise cells and bilinear taps in registers).
+#if defined(__GNUC__) || defined(__clang__)
+#define PAPERCRAFT_NOINLINE __attribute__((noinline))
+#define PAPERCRAFT_ALWAYS_INLINE __attribute__((always_inline)) inline
+#define PAPERCRAFT_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define PAPERCRAFT_NOINLINE
+#define PAPERCRAFT_ALWAYS_INLINE inline
+#define PAPERCRAFT_UNLIKELY(x) (x)
+#endif
+
+// Compile-time specialized twin of ReadPixelPtr for hot bilinear samplers.
+// Eliminates per-tap depth and alpha-mode branches so the compiler can inline
+// and vectorize the four-tap LerpColor. Bit-identical to ReadPixelPtr.
+template <PixelDepth Depth, AlphaMode Alpha>
+inline RgbaColor ReadPixelTyped(const std::uint8_t* ptr) {
+  RgbaColor out;
+  if constexpr (Depth == PixelDepth::kFloat) {
+    float c[4];
+    std::memcpy(c, ptr, sizeof(c));
+    out = {c[0], c[1], c[2], c[3]};
+  } else if constexpr (Depth == PixelDepth::kShort) {
+    std::uint16_t c[4];
+    std::memcpy(c, ptr, sizeof(c));
+    constexpr float kInv = 1.0f / 65535.0f;
+    out = {c[0] * kInv, c[1] * kInv, c[2] * kInv, c[3] * kInv};
+  } else {
+    constexpr float kInvByte = 1.0f / 255.0f;
+    out = {ptr[0] * kInvByte, ptr[1] * kInvByte, ptr[2] * kInvByte,
+           ptr[3] * kInvByte};
+  }
+  if constexpr (Alpha == AlphaMode::kOpaque) {
+    out.a = 1.0f;
+  } else if constexpr (Alpha == AlphaMode::kUnPremultiplied) {
+    const float a = Clamp01(out.a);
+    out = {out.r * a, out.g * a, out.b * a, a};
+  }
+  return out;
+}
+
+// Cold border/out-of-bounds fallback for SampleBilinearTyped, split out so the
+// interior 4-tap fast path stays tiny and branch-minimal.
+template <PixelDepth Depth, AlphaMode Alpha>
+PAPERCRAFT_NOINLINE RgbaColor SampleBilinearBorderTyped(const ImageView& view,
+                                                        float px, float py,
+                                                        int x0, int y0,
+                                                        float fx, float fy) {
+  const float fx1 = static_cast<float>(view.bounds.x1);
+  const float fy1 = static_cast<float>(view.bounds.y1);
+  const float fx2 = static_cast<float>(view.bounds.x2);
+  const float fy2 = static_cast<float>(view.bounds.y2);
+  if (px < fx1 - 1.0f || px > fx2 + 1.0f || py < fy1 - 1.0f ||
+      py > fy2 + 1.0f) {
+    return {};
+  }
+  constexpr std::ptrdiff_t kPxBytes =
+      Depth == PixelDepth::kFloat ? 16 : (Depth == PixelDepth::kShort ? 8 : 4);
+  const auto* base = static_cast<const std::uint8_t*>(view.data);
   auto read_safe = [&](int ix, int iy) -> RgbaColor {
     if (ix < view.bounds.x1 || ix >= view.bounds.x2 || iy < view.bounds.y1 ||
         iy >= view.bounds.y2) {
       return {};
     }
-    return ReadPixel(view, ix, iy);
+    const std::uint8_t* p =
+        base +
+        static_cast<std::ptrdiff_t>(iy - view.bounds.y1) * view.row_bytes +
+        static_cast<std::ptrdiff_t>(ix - view.bounds.x1) * kPxBytes;
+    return ReadPixelTyped<Depth, Alpha>(p);
   };
-
   return LerpColor(
       LerpColor(read_safe(x0, y0), read_safe(x0 + 1, y0), fx),
       LerpColor(read_safe(x0, y0 + 1), read_safe(x0 + 1, y0 + 1), fx), fy);
+}
+
+// Compile-time specialized bilinear sampler over `view` (transparent outside
+// `view.bounds`). Assumes `view` is already validated. Checks the interior
+// 4-tap condition first so interior pixels skip the four float boundary
+// checks. Bit-identical to SampleBilinearTransparentOutside.
+template <PixelDepth Depth, AlphaMode Alpha>
+RgbaColor SampleBilinearTyped(const ImageView& view, float px, float py) {
+  const float sx = px - 0.5f;
+  const float sy = py - 0.5f;
+  const int x0 = static_cast<int>(std::floor(sx));
+  const int y0 = static_cast<int>(std::floor(sy));
+  const float fx = sx - static_cast<float>(x0);
+  const float fy = sy - static_cast<float>(y0);
+
+  if (PAPERCRAFT_UNLIKELY(x0 < view.bounds.x1 || x0 + 1 >= view.bounds.x2 ||
+                          y0 < view.bounds.y1 || y0 + 1 >= view.bounds.y2)) {
+    return SampleBilinearBorderTyped<Depth, Alpha>(view, px, py, x0, y0, fx,
+                                                   fy);
+  }
+
+  constexpr std::ptrdiff_t kPxBytes =
+      Depth == PixelDepth::kFloat ? 16 : (Depth == PixelDepth::kShort ? 8 : 4);
+  const auto* base = static_cast<const std::uint8_t*>(view.data);
+  const std::uint8_t* p00 =
+      base + static_cast<std::ptrdiff_t>(y0 - view.bounds.y1) * view.row_bytes +
+      static_cast<std::ptrdiff_t>(x0 - view.bounds.x1) * kPxBytes;
+  const std::uint8_t* p01 = p00 + view.row_bytes;
+  return LerpColor(LerpColor(ReadPixelTyped<Depth, Alpha>(p00),
+                             ReadPixelTyped<Depth, Alpha>(p00 + kPxBytes), fx),
+                   LerpColor(ReadPixelTyped<Depth, Alpha>(p01),
+                             ReadPixelTyped<Depth, Alpha>(p01 + kPxBytes), fx),
+                   fy);
+}
+
+using BilinearSampleFn = RgbaColor (*)(const ImageView&, float, float);
+
+// Returns the specialized SampleBilinearTyped function pointer for `depth` and
+// `alpha_mode`, resolved once per frame outside pixel loops.
+BilinearSampleFn SelectBilinearSampler(PixelDepth depth, AlphaMode alpha_mode) {
+  switch (depth) {
+    case PixelDepth::kFloat:
+      switch (alpha_mode) {
+        case AlphaMode::kOpaque:
+          return &SampleBilinearTyped<PixelDepth::kFloat, AlphaMode::kOpaque>;
+        case AlphaMode::kUnPremultiplied:
+          return &SampleBilinearTyped<PixelDepth::kFloat,
+                                      AlphaMode::kUnPremultiplied>;
+        case AlphaMode::kPremultiplied:
+        default:
+          return &SampleBilinearTyped<PixelDepth::kFloat,
+                                      AlphaMode::kPremultiplied>;
+      }
+    case PixelDepth::kShort:
+      switch (alpha_mode) {
+        case AlphaMode::kOpaque:
+          return &SampleBilinearTyped<PixelDepth::kShort, AlphaMode::kOpaque>;
+        case AlphaMode::kUnPremultiplied:
+          return &SampleBilinearTyped<PixelDepth::kShort,
+                                      AlphaMode::kUnPremultiplied>;
+        case AlphaMode::kPremultiplied:
+        default:
+          return &SampleBilinearTyped<PixelDepth::kShort,
+                                      AlphaMode::kPremultiplied>;
+      }
+    case PixelDepth::kByte:
+    default:
+      switch (alpha_mode) {
+        case AlphaMode::kOpaque:
+          return &SampleBilinearTyped<PixelDepth::kByte, AlphaMode::kOpaque>;
+        case AlphaMode::kUnPremultiplied:
+          return &SampleBilinearTyped<PixelDepth::kByte,
+                                      AlphaMode::kUnPremultiplied>;
+        case AlphaMode::kPremultiplied:
+        default:
+          return &SampleBilinearTyped<PixelDepth::kByte,
+                                      AlphaMode::kPremultiplied>;
+      }
+  }
+}
+
+// Bilinear sample of `view` at source px (px, py), treating everything
+// outside `view.bounds` as transparent black so clip edges fade over one
+// pixel instead of smearing the border. Pixel centers sit at +0.5, hence the
+// -0.5 shift. Points more than 1 px outside return transparent at once.
+RgbaColor SampleBilinearTransparentOutside(const ImageView& view, float px,
+                                           float py) {
+  if (!IsValidRgbaView(view)) {
+    return {};
+  }
+  return SelectBilinearSampler(view.depth, view.alpha_mode)(view, px, py);
 }
 
 // ---------------------------------------------------------------------------
@@ -327,127 +514,197 @@ float Hash2D(int ix, int iy, std::uint32_t seed) {
   return static_cast<float>(h & 0x00FFFFFFu) * (1.0f / 16777215.0f);
 }
 
-// Hashed corner values of one integer value-noise lattice cell.
-struct NoiseCell {
-  // Lower lattice corner of the cell.
-  int ix = 0;
-  int iy = 0;
-  // Corner hashes in [0, 1]: n00 = (ix, iy), n10 = (ix + 1, iy),
-  // n01 = (ix, iy + 1), n11 = (ix + 1, iy + 1).
+// One-cell lattice cache for scanline-coherent 2D value noise. Consecutive
+// pixels along a scanline stay inside the same lattice cell 90-99% of the time
+// (or step +1 in x, reusing two corner hashes). Storing float cell origins
+// (ix_f, iy_f) and precomputed edge differences (d0, d1) lets the hot path
+// compute fx = x - ix_f, fy = y - iy_f and check [0, 1) purely in FP registers
+// with zero std::floor or int-conversion stalls. Splitting Refill out-of-line
+// keeps Eval tiny so the compiler inlines and interleaves multiple noise
+// octaves across FP pipes. Produces bit-identical values to ValueNoise2D.
+struct CachedValueNoise {
+  int ix = -2147483647 - 1;
+  int iy = -2147483647 - 1;
+  // Unreachable sentinel origins so the very first Eval always triggers Refill.
+  float ix_f = 1e30f;
+  float iy_f = 1e30f;
   float n00 = 0.0f;
   float n10 = 0.0f;
   float n01 = 0.0f;
   float n11 = 0.0f;
+  // Precomputed Lerp spans: n10 - n00 and n11 - n01.
+  float d0 = 0.0f;
+  float d1 = 0.0f;
+
+  // Cold path: hashes corners when (x, y) leaves [ix, ix+1) x [iy, iy+1).
+  PAPERCRAFT_NOINLINE void Refill(float x, float y, std::uint32_t seed) {
+    const int nix = static_cast<int>(std::floor(x));
+    const int niy = static_cast<int>(std::floor(y));
+    if (niy == iy && nix == ix + 1) {
+      ix = nix;
+      ix_f = static_cast<float>(nix);
+      n00 = n10;
+      n01 = n11;
+      n10 = Hash2D(nix + 1, niy, seed);
+      n11 = Hash2D(nix + 1, niy + 1, seed);
+    } else if (nix != ix || niy != iy) {
+      ix = nix;
+      iy = niy;
+      ix_f = static_cast<float>(nix);
+      iy_f = static_cast<float>(niy);
+      n00 = Hash2D(nix, niy, seed);
+      n10 = Hash2D(nix + 1, niy, seed);
+      n01 = Hash2D(nix, niy + 1, seed);
+      n11 = Hash2D(nix + 1, niy + 1, seed);
+    }
+    d0 = n10 - n00;
+    d1 = n11 - n01;
+  }
+
+  // Hot path: checks [0, 1) purely in FP registers and interpolates inline.
+  PAPERCRAFT_ALWAYS_INLINE float Eval(float x, float y, std::uint32_t seed) {
+    float fx = x - ix_f;
+    float fy = y - iy_f;
+    if (PAPERCRAFT_UNLIKELY(
+            !(fx >= 0.0f && fx < 1.0f && fy >= 0.0f && fy < 1.0f))) {
+      Refill(x, y, seed);
+      fx = x - ix_f;
+      fy = y - iy_f;
+    }
+    const float ux = fx * fx * fx * (fx * (fx * 6.0f - 15.0f) + 10.0f);
+    const float uy = fy * fy * fy * (fy * (fy * 6.0f - 15.0f) + 10.0f);
+    const float a = n00 + d0 * ux;
+    const float b = n01 + d1 * ux;
+    return a + (b - a) * uy;
+  }
 };
 
-// Hashes the four corners of the lattice cell with lower corner (ix, iy).
-NoiseCell HashNoiseCell(int ix, int iy, std::uint32_t seed) {
-  return {ix,
-          iy,
-          Hash2D(ix, iy, seed),
-          Hash2D(ix + 1, iy, seed),
-          Hash2D(ix, iy + 1, seed),
-          Hash2D(ix + 1, iy + 1, seed)};
-}
+// Frame-constant parameters for cached TearEdgeNoise, PaperFiberGrain, and
+// PaperCreaseField evaluation. Built once per frame so per-pixel loops avoid
+// divisions, octave weight loops, and seed offset arithmetic.
+struct PaperNoiseParams {
+  // TearEdgeNoise constants.
+  int tear_octaves = 5;
+  float tear_freq[6] = {};
+  float tear_amp[6] = {};
+  float tear_norm = 1.0f;
+  std::uint32_t tear_seed[6] = {};
+  // PaperFiberGrain constants.
+  float grain_s = 56.0f;
+  std::uint32_t grain_seed0 = 31u;
+  std::uint32_t grain_seed1 = 173u;
+  // PaperCreaseField constants (3 octaves).
+  float crease_freq[3] = {};
+  float crease_w[3] = {};
+  float crease_total_w = 1.0f;
+  std::uint32_t crease_seed[3] = {};
+  // HingeCreaseMarks wobble seed.
+  std::uint32_t hinge_wobble_seed = 313u;
+};
 
-// Quintic-faded bilinear interpolation of `cell` at lattice point (x, y).
-// The fade 6t^5 - 15t^4 + 10t^3 (Perlin's improved fade) has zero first and
-// second derivatives at cell borders, which hides the lattice. (x, y) must
-// lie inside the cell.
-float InterpolateNoiseCell(const NoiseCell& cell, float x, float y) {
-  const float fx = x - static_cast<float>(cell.ix);
-  const float fy = y - static_cast<float>(cell.iy);
-  const float ux = fx * fx * fx * (fx * (fx * 6.0f - 15.0f) + 10.0f);
-  const float uy = fy * fy * fy * (fy * (fy * 6.0f - 15.0f) + 10.0f);
-  return Lerp(Lerp(cell.n00, cell.n10, ux), Lerp(cell.n01, cell.n11, ux), uy);
-}
-
-// Smooth 2D value noise in [0, 1] at lattice coordinate (x, y); one lattice
-// unit is roughly one noise feature.
-float ValueNoise2D(float x, float y, std::uint32_t seed) {
-  const int ix = static_cast<int>(std::floor(x));
-  const int iy = static_cast<int>(std::floor(y));
-  return InterpolateNoiseCell(HashNoiseCell(ix, iy, seed), x, y);
-}
-
-// Signed [-1, 1] fractional Brownian motion for ragged torn paper edges.
-// (nx, ny) are normalized `nu` coordinates; `frequency` is the base feature
-// count per min(frame width, height), floored at 0.5. Octaves clamp to
-// [1, 6]. Lacunarity 2.07 (slightly off 2 so octaves do not align) and gain
-// 0.52; each octave gets its own seed (+97 * i). Dividing by the summed
-// amplitudes keeps the result in [-1, 1].
-float TearEdgeNoise(float nx, float ny, float frequency, int octaves,
-                    std::uint32_t seed) {
-  const int clamped_octaves = std::min(6, std::max(1, octaves));
-  float sum = 0.0f;
-  float amp = 0.55f;
-  float norm = 0.0f;
-  float freq = std::max(0.5f, frequency);
-  for (int i = 0; i < clamped_octaves; ++i) {
-    const float n = ValueNoise2D(nx * freq, ny * freq,
-                                 seed + static_cast<std::uint32_t>(i) * 97u);
-    sum += (n * 2.0f - 1.0f) * amp;
-    norm += amp;
-    freq *= 2.07f;
-    amp *= 0.52f;
+// Precomputes PaperNoiseParams using the exact floating-point recurrence of
+// TearEdgeNoise, PaperFiberGrain, and PaperCreaseField so cached evaluations
+// are bit-identical.
+PaperNoiseParams BuildPaperNoiseParams(float tear_frequency, int tear_octaves,
+                                       std::uint32_t tear_seed,
+                                       float grain_scale, float crease_scale,
+                                       std::uint32_t seed) {
+  PaperNoiseParams p;
+  p.tear_octaves = std::min(6, std::max(1, tear_octaves));
+  float tf = std::max(0.5f, tear_frequency);
+  float ta = 0.55f;
+  float tn = 0.0f;
+  for (int i = 0; i < p.tear_octaves; ++i) {
+    p.tear_freq[i] = tf;
+    p.tear_amp[i] = ta;
+    p.tear_seed[i] = tear_seed + static_cast<std::uint32_t>(i) * 97u;
+    tn += ta;
+    tf *= 2.07f;
+    ta *= 0.52f;
   }
-  return norm > 0.0f ? (sum / norm) : 0.0f;
+  p.tear_norm = tn;
+
+  p.grain_s = 56.0f / std::max(0.1f, grain_scale);
+  p.grain_seed0 = seed + 31u;
+  p.grain_seed1 = seed + 173u;
+
+  float cf = std::max(0.25f, crease_scale) * 1.6f;
+  float cw = 0.55f;
+  float ctw = 0.0f;
+  const std::uint32_t crease_base_seed = seed + 89u;
+  for (int i = 0; i < 3; ++i) {
+    p.crease_freq[i] = cf;
+    p.crease_w[i] = cw;
+    p.crease_seed[i] = crease_base_seed + static_cast<std::uint32_t>(i) * 211u;
+    ctw += cw;
+    cf *= 1.95f;
+    cw *= 0.55f;
+  }
+  p.crease_total_w = ctw;
+  p.hinge_wobble_seed = seed + 313u;
+  return p;
 }
 
-// Fine cardstock fiber grain: a brightness multiplier in [0.81, 1.04] at
-// normalized (nx, ny). Two anisotropic value-noise octaves (stretched
-// differently in x and y, like paper fibers); 56 is the fiber density per
-// min(frame width, height) at scale 1. Callers blend the result toward 1 by
-// Grain Strength.
-float PaperFiberGrain(float nx, float ny, float scale, std::uint32_t seed) {
-  const float s = 56.0f / std::max(0.1f, scale);
-  const float n1 = ValueNoise2D(nx * s * 1.15f, ny * s * 0.90f, seed + 31u);
-  const float n2 = ValueNoise2D(nx * s * 2.45f, ny * s * 2.65f, seed + 173u);
-  const float grain = n1 * 0.6f + n2 * 0.4f;
-  return Lerp(0.81f, 1.04f, grain);
+// Per-scanline noise cell cache shared across all octaves of paper shading.
+// Lives on the stack inside each parallel_for worker row.
+struct PaperNoiseCache {
+  CachedValueNoise tear[6];
+  CachedValueNoise grain[2];
+  CachedValueNoise crease[3];
+  CachedValueNoise hinge_wobble;
+};
+
+// Cached, bit-identical equivalent of TearEdgeNoise using `p` and `cache`.
+inline float EvalTearNoiseCached(const PaperNoiseParams& p,
+                                 PaperNoiseCache* cache, float nx, float ny) {
+  float sum = 0.0f;
+  for (int i = 0; i < p.tear_octaves; ++i) {
+    const float n = cache->tear[i].Eval(nx * p.tear_freq[i],
+                                        ny * p.tear_freq[i], p.tear_seed[i]);
+    sum += (n * 2.0f - 1.0f) * p.tear_amp[i];
+  }
+  return p.tear_norm > 0.0f ? (sum / p.tear_norm) : 0.0f;
 }
 
-// Ridged-noise octaves of PaperCreaseField.
-constexpr int kCreaseOctaves = 3;
-
-// Sheared lattice coordinates of crease octave `i` at normalized (nx, ny).
-// Octaves 1 and 2 are sheared in opposite directions so creases do not all
-// follow the lattice axes.
-void CreaseOctaveCoords(float nx, float ny, float freq, int i, float* rx,
-                        float* ry) {
-  *rx = nx * freq + (i == 1 ? 0.37f * ny * freq : 0.0f);
-  *ry = ny * freq + (i == 2 ? -0.41f * nx * freq : 0.0f);
+// Cached, bit-identical equivalent of PaperFiberGrain using `p` and `cache`.
+PAPERCRAFT_ALWAYS_INLINE float EvalFiberGrainCached(const PaperNoiseParams& p,
+                                                    PaperNoiseCache* cache,
+                                                    float nx, float ny) {
+  const float nsx = nx * p.grain_s;
+  const float nsy = ny * p.grain_s;
+  const float n1 =
+      cache->grain[0].Eval(nsx * 1.15f, nsy * 0.90f, p.grain_seed0);
+  const float n2 =
+      cache->grain[1].Eval(nsx * 2.45f, nsy * 2.65f, p.grain_seed1);
+  return Lerp(0.81f, 1.04f, n1 * 0.6f + n2 * 0.4f);
 }
 
 // Ridged transform of value noise n in [0, 1]: (1 - |2n - 1|)^3 peaks
 // sharply at n = 0.5, which turns smooth noise into thin crease lines.
-float RidgeOf(float n) {
+PAPERCRAFT_ALWAYS_INLINE float RidgeOf(float n) {
   const float ridge = 1.0f - std::abs(2.0f * n - 1.0f);
   return ridge * ridge * ridge;
 }
 
-// Sharp ridged crease field returning [0, 1] where 1.0 = sharp fold
-// valley, at normalized (nx, ny). `scale` sets the crease density (x 1.6,
-// floored at 0.25). Octaves use lacunarity 1.95, gain 0.55, and seed
-// +211 * i.
-float PaperCreaseField(float nx, float ny, float scale, std::uint32_t seed) {
-  const float s = std::max(0.25f, scale) * 1.6f;
+// Cached, bit-identical 3-octave ridged crease field in [0, 1] (1.0 = sharp
+// fold valley) at normalized (nx, ny). Octaves 1 and 2 are sheared in opposite
+// directions so creases do not align with the lattice axes.
+PAPERCRAFT_ALWAYS_INLINE float EvalCreaseFieldCached(const PaperNoiseParams& p,
+                                                     PaperNoiseCache* cache,
+                                                     float nx, float ny) {
+  const float f0 = p.crease_freq[0];
+  const float f1 = p.crease_freq[1];
+  const float f2 = p.crease_freq[2];
+  const float n0 = cache->crease[0].Eval(nx * f0, ny * f0, p.crease_seed[0]);
+  const float n1 = cache->crease[1].Eval(nx * f1 + 0.37f * ny * f1, ny * f1,
+                                         p.crease_seed[1]);
+  const float n2 = cache->crease[2].Eval(nx * f2, ny * f2 + (-0.41f * nx * f2),
+                                         p.crease_seed[2]);
   float ridge_sum = 0.0f;
-  float weight = 0.55f;
-  float total_w = 0.0f;
-  float freq = s;
-  for (int i = 0; i < kCreaseOctaves; ++i) {
-    float rx = 0.0f;
-    float ry = 0.0f;
-    CreaseOctaveCoords(nx, ny, freq, i, &rx, &ry);
-    const float n =
-        ValueNoise2D(rx, ry, seed + static_cast<std::uint32_t>(i) * 211u);
-    ridge_sum += RidgeOf(n) * weight;
-    total_w += weight;
-    freq *= 1.95f;
-    weight *= 0.55f;
-  }
-  return total_w > 0.0f ? Clamp01(ridge_sum / total_w) : 0.0f;
+  ridge_sum += RidgeOf(n0) * p.crease_w[0];
+  ridge_sum += RidgeOf(n1) * p.crease_w[1];
+  ridge_sum += RidgeOf(n2) * p.crease_w[2];
+  return p.crease_total_w > 0.0f ? Clamp01(ridge_sum / p.crease_total_w) : 0.0f;
 }
 
 // ---------------------------------------------------------------------------
@@ -459,8 +716,10 @@ float PaperCreaseField(float nx, float ny, float scale, std::uint32_t seed) {
 // `aspect` = canvas width / height keeps the badge round; radii are in units
 // of canvas height. The +-0.004 smoothstep widths give a soft edge of about
 // 4 px on each side at 1080p. Returns premultiplied color, transparent
-// outside the scalloped silhouette.
-RgbaColor EvaluateDemoSticker(float nx, float ny, float aspect) {
+// outside the scalloped silhouette. Kept out-of-line so timeline-clip renders
+// inline EvaluateSubjectAtCanonicalPx cleanly.
+PAPERCRAFT_NOINLINE RgbaColor EvaluateDemoSticker(float nx, float ny,
+                                                  float aspect) {
   const float dx = (nx - 0.5f) * aspect;
   const float dy = ny - 0.5f;
   const float r = std::sqrt(dx * dx + dy * dy);
@@ -490,6 +749,40 @@ RgbaColor EvaluateDemoSticker(float nx, float ny, float aspect) {
           outer_mask};
 }
 
+// Precomputed frame-constant parameters for ApplyChromaKey.
+struct ChromaKeyParams {
+  float kr = 0.0f;
+  float kg = 1.0f;
+  float kb = 0.0f;
+  float k_luma_p06 = 0.647f;  // 0.299*kr + 0.587*kg + 0.114*kb + 0.06.
+  float balance = 0.5f;
+  float low = 0.16f;
+  float high = 0.42f;
+  // 1 = green screen spill suppression, 2 = blue screen, 0 = neither.
+  int spill_mode = 1;
+};
+
+// Builds ChromaKeyParams from `params` once per frame.
+ChromaKeyParams BuildChromaKeyParams(const CutoutParams& params) {
+  ChromaKeyParams ck;
+  ck.kr = params.key_r;
+  ck.kg = params.key_g;
+  ck.kb = params.key_b;
+  ck.k_luma_p06 = (0.299f * ck.kr + 0.587f * ck.kg + 0.114f * ck.kb) + 0.06f;
+  ck.balance = Clamp01(params.key_balance);
+  const float gain = Clamp(params.key_gain, 0.1f, 3.0f);
+  ck.low = 0.16f * gain;
+  ck.high = 0.36f * gain + 0.06f;
+  if (ck.kg >= ck.kr && ck.kg >= ck.kb) {
+    ck.spill_mode = 1;
+  } else if (ck.kb >= ck.kr && ck.kb >= ck.kg) {
+    ck.spill_mode = 2;
+  } else {
+    ck.spill_mode = 0;
+  }
+  return ck;
+}
+
 // Chroma keyer + spill suppressor expecting premultiplied RGBA and returning
 // premultiplied RGBA.
 //
@@ -501,50 +794,63 @@ RgbaColor EvaluateDemoSticker(float nx, float ny, float aspect) {
 // (tuned by eye). Spill: for a green (or blue) key, the dominant channel is
 // pulled toward the mean of the other two, fully where keyed out and by 45%
 // where fully kept.
-RgbaColor ApplyChromaKey(const CutoutParams& params,
-                         const RgbaColor& premult_src) {
+inline RgbaColor ApplyChromaKeyFast(const ChromaKeyParams& ck,
+                                    const RgbaColor& premult_src) {
   const float a = Clamp01(premult_src.a);
   if (a <= 1e-4f) {
     return {};
   }
-  const float inv_a = 1.0f / a;
-  float r = premult_src.r * inv_a;
-  float g = premult_src.g * inv_a;
-  float b = premult_src.b * inv_a;
+  float r = premult_src.r;
+  float g = premult_src.g;
+  float b = premult_src.b;
+  if (a != 1.0f) {
+    const float inv_a = 1.0f / a;
+    r *= inv_a;
+    g *= inv_a;
+    b *= inv_a;
+  }
 
-  const float kr = params.key_r;
-  const float kg = params.key_g;
-  const float kb = params.key_b;
+  float dist = 0.0f;
+  if (ck.balance <= 0.0f) {
+    const float dr_rgb = r - ck.kr;
+    const float dg_rgb = g - ck.kg;
+    const float db_rgb = b - ck.kb;
+    dist = std::sqrt(dr_rgb * dr_rgb + dg_rgb * dg_rgb + db_rgb * db_rgb);
+  } else if (ck.balance >= 1.0f) {
+    const float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+    const float luma_ratio = Clamp(ck.k_luma_p06 / (luma + 0.06f), 0.35f, 2.5f);
+    const float dr_c = r * luma_ratio - ck.kr;
+    const float dg_c = g * luma_ratio - ck.kg;
+    const float db_c = b * luma_ratio - ck.kb;
+    dist = std::sqrt(dr_c * dr_c + dg_c * dg_c + db_c * db_c);
+  } else {
+    const float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+    const float luma_ratio = Clamp(ck.k_luma_p06 / (luma + 0.06f), 0.35f, 2.5f);
+    const float dr_c = r * luma_ratio - ck.kr;
+    const float dg_c = g * luma_ratio - ck.kg;
+    const float db_c = b * luma_ratio - ck.kb;
+    const float dist_chroma =
+        std::sqrt(dr_c * dr_c + dg_c * dg_c + db_c * db_c);
+    const float dr_rgb = r - ck.kr;
+    const float dg_rgb = g - ck.kg;
+    const float db_rgb = b - ck.kb;
+    const float dist_rgb =
+        std::sqrt(dr_rgb * dr_rgb + dg_rgb * dg_rgb + db_rgb * db_rgb);
+    dist = Lerp(dist_rgb, dist_chroma, ck.balance);
+  }
 
-  const float luma = 0.299f * r + 0.587f * g + 0.114f * b;
-  const float k_luma = 0.299f * kr + 0.587f * kg + 0.114f * kb;
-  const float luma_ratio =
-      Clamp((k_luma + 0.06f) / (luma + 0.06f), 0.35f, 2.5f);
-
-  const float dr_c = r * luma_ratio - kr;
-  const float dg_c = g * luma_ratio - kg;
-  const float db_c = b * luma_ratio - kb;
-  const float dist_chroma = std::sqrt(dr_c * dr_c + dg_c * dg_c + db_c * db_c);
-
-  const float dr_rgb = r - kr;
-  const float dg_rgb = g - kg;
-  const float db_rgb = b - kb;
-  const float dist_rgb =
-      std::sqrt(dr_rgb * dr_rgb + dg_rgb * dg_rgb + db_rgb * db_rgb);
-
-  const float dist = Lerp(dist_rgb, dist_chroma, Clamp01(params.key_balance));
-  const float gain = Clamp(params.key_gain, 0.1f, 3.0f);
-  const float low = 0.16f * gain;
-  const float high = 0.36f * gain + 0.06f;
-  const float key_alpha = Smoothstep(low, high, dist);
+  const float key_alpha = Smoothstep(ck.low, ck.high, dist);
+  if (key_alpha == 0.0f) {
+    return {};
+  }
 
   // Suppress green or blue spill along semi-transparent matte edges.
-  if (kg >= kr && kg >= kb) {
+  if (ck.spill_mode == 1) {
     const float avg_rb = 0.5f * (r + b);
     if (g > avg_rb) {
       g = Lerp(g, avg_rb, 1.0f - key_alpha * 0.55f);
     }
-  } else if (kb >= kr && kb >= kg) {
+  } else if (ck.spill_mode == 2) {
     const float avg_rg = 0.5f * (r + g);
     if (b > avg_rg) {
       b = Lerp(b, avg_rg, 1.0f - key_alpha * 0.55f);
@@ -553,6 +859,54 @@ RgbaColor ApplyChromaKey(const CutoutParams& params,
 
   const float out_a = a * key_alpha;
   return {Clamp01(r) * out_a, Clamp01(g) * out_a, Clamp01(b) * out_a, out_a};
+}
+
+// Alpha-only chroma keyer for SDF matte construction (skips spill suppression
+// and output RGB premultiplication; bit-identical alpha to ApplyChromaKeyFast).
+inline float EvaluateChromaKeyAlpha(const ChromaKeyParams& ck,
+                                    const RgbaColor& premult_src) {
+  const float a = Clamp01(premult_src.a);
+  if (a <= 1e-4f) {
+    return 0.0f;
+  }
+  float r = premult_src.r;
+  float g = premult_src.g;
+  float b = premult_src.b;
+  if (a != 1.0f) {
+    const float inv_a = 1.0f / a;
+    r *= inv_a;
+    g *= inv_a;
+    b *= inv_a;
+  }
+  float dist = 0.0f;
+  if (ck.balance <= 0.0f) {
+    const float dr = r - ck.kr;
+    const float dg = g - ck.kg;
+    const float db = b - ck.kb;
+    dist = std::sqrt(dr * dr + dg * dg + db * db);
+  } else if (ck.balance >= 1.0f) {
+    const float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+    const float lr = Clamp(ck.k_luma_p06 / (luma + 0.06f), 0.35f, 2.5f);
+    const float dr = r * lr - ck.kr;
+    const float dg = g * lr - ck.kg;
+    const float db = b * lr - ck.kb;
+    dist = std::sqrt(dr * dr + dg * dg + db * db);
+  } else {
+    const float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+    const float lr = Clamp(ck.k_luma_p06 / (luma + 0.06f), 0.35f, 2.5f);
+    const float dr_c = r * lr - ck.kr;
+    const float dg_c = g * lr - ck.kg;
+    const float db_c = b * lr - ck.kb;
+    const float dist_chroma =
+        std::sqrt(dr_c * dr_c + dg_c * dg_c + db_c * db_c);
+    const float dr_rgb = r - ck.kr;
+    const float dg_rgb = g - ck.kg;
+    const float db_rgb = b - ck.kb;
+    const float dist_rgb =
+        std::sqrt(dr_rgb * dr_rgb + dg_rgb * dg_rgb + db_rgb * db_rgb);
+    dist = Lerp(dist_rgb, dist_chroma, ck.balance);
+  }
+  return a * Smoothstep(ck.low, ck.high, dist);
 }
 
 // Per-frame constants of the Media Placement inverse transform, built once by
@@ -588,6 +942,10 @@ struct SubjectTransform {
   float rod_scale_y = 1.0f;
   // Render the built-in sticker (Source Mode 1, or no valid source clip).
   bool use_demo = false;
+  // Pre-selected specialized bilinear sampler for `source` (null if use_demo).
+  BilinearSampleFn sample_fn = nullptr;
+  // Precomputed chroma-key constants when params.enable_chroma_key is true.
+  ChromaKeyParams chroma_key;
 };
 
 // Precomputes the SubjectTransform for `params`, `source`, and the canonical
@@ -619,6 +977,10 @@ SubjectTransform BuildSubjectTransform(const CutoutParams& params,
     xf.src_rod_h = static_cast<float>(std::max(1, src_rod.y2 - src_rod.y1));
     xf.rod_scale_x = xf.src_rod_w * xf.inv_cw;
     xf.rod_scale_y = xf.src_rod_h * xf.inv_ch;
+    xf.sample_fn = SelectBilinearSampler(source.depth, source.alpha_mode);
+  }
+  if (params.enable_chroma_key) {
+    xf.chroma_key = BuildChromaKeyParams(params);
   }
   return xf;
 }
@@ -628,10 +990,10 @@ SubjectTransform BuildSubjectTransform(const CutoutParams& params,
 // Inverse placement: translate to the placed center, rotate by -angle, divide
 // by Media Scale, then translate back to the canvas center. Returns
 // premultiplied color. Read-only; called per pixel from parallel_for workers.
-RgbaColor EvaluateSubjectAtCanonicalPx(const CutoutParams& params,
-                                       const SubjectTransform& xf,
-                                       const ImageView& source, float px,
-                                       float py) {
+inline RgbaColor EvaluateSubjectAtCanonicalPx(const CutoutParams& params,
+                                              const SubjectTransform& xf,
+                                              const ImageView& source, float px,
+                                              float py) {
   const float dx = px - (xf.cx_canvas + xf.offset_x_px);
   const float dy = py - (xf.cy_canvas + xf.offset_y_px);
 
@@ -647,14 +1009,14 @@ RgbaColor EvaluateSubjectAtCanonicalPx(const CutoutParams& params,
   }
 
   // Remap canonical pixel coordinates via full-frame source RoD so cropped
-  // input buffers map accurately while SampleBilinearTransparentOutside guards
-  // physical bounds.
+  // input buffers map accurately while SampleBilinearTyped guards physical
+  // bounds.
   const float sx = xf.src_rod_x1 + (rx - xf.origin_x) * xf.rod_scale_x;
   const float sy = xf.src_rod_y1 + (ry - xf.origin_y) * xf.rod_scale_y;
 
-  const RgbaColor raw = SampleBilinearTransparentOutside(source, sx, sy);
+  const RgbaColor raw = xf.sample_fn(source, sx, sy);
   if (params.enable_chroma_key) {
-    return ApplyChromaKey(params, raw);
+    return ApplyChromaKeyFast(xf.chroma_key, raw);
   }
   return raw;
 }
@@ -683,19 +1045,17 @@ void RunScanlines(int y_begin, int y_end, const ParallelRowsFn& parallel_for,
 }
 
 // Writes transparent black over output px [x_begin, x_end) x
-// [y_begin, y_end), which must lie inside `output.bounds`. Streams each row
-// through one pointer (WritePixelPtr) instead of recomputing the address
-// per pixel; rows run on parallel_for workers.
+// [y_begin, y_end), which must lie inside `output.bounds`. Zeroing the raw
+// bytes is bit-identical to WritePixelPtr({}, ...) for IEEE-754 float, uint16,
+// and uint8 buffers. Rows run on parallel_for workers.
 void ClearOutputRows(const ImageView& output, int x_begin, int x_end,
                      int y_begin, int y_end,
                      const ParallelRowsFn& parallel_for) {
-  const std::ptrdiff_t out_pixel_bytes = PixelSizeBytes(output);
-  const PixelDepth out_depth = output.depth;
+  const std::size_t row_bytes =
+      static_cast<std::size_t>(x_end - x_begin) *
+      static_cast<std::size_t>(PixelSizeBytes(output));
   RunScanlines(y_begin, y_end, parallel_for, [&](int y) {
-    std::uint8_t* out_px = PixelMutPtr(output, x_begin, y);
-    for (int x = x_begin; x < x_end; ++x, out_px += out_pixel_bytes) {
-      WritePixelPtr(out_px, out_depth, {});
-    }
+    std::memset(PixelMutPtr(output, x_begin, y), 0, row_bytes);
   });
 }
 
@@ -799,40 +1159,39 @@ void DistanceTransform1D(const float* input, int n, int* v, std::int64_t* z_num,
 // float, and columns without features stay at 1e20). The row pass then runs
 // the general 1D transform over those squared distances.
 //
-// Threading: phase 1 hands each worker a block of kColBlock (64) columns;
-// its slice of `scratch` is block-major (block x0 starts at x0 * height), so
-// writes never overlap. Phase 2 hands each worker one grid row with stack
-// scratch. `scratch` lets callers reuse the int buffer across calls (its
-// nullptr default is declared in papercraft_kernel_internal.h). Grids
-// larger than kMaxSdfDim on either side are left untouched.
+// Threading: phase 1 hands each worker a block of kColBlock (16) columns
+// (60 blocks at 960 wide, staying above OpenFX's 16-item parallel threshold)
+// and keeps its top-down distances in a 30 KB int16_t stack buffer that stays
+// in L1 cache (no heap allocation). Phase 2 hands each worker one grid row
+// with stack scratch. `scratch` is accepted for API compatibility and unused.
+// Grids larger than kMaxSdfDim on either side are left untouched.
 void DistanceTransform2D(int width, int height,
                          const ParallelRowsFn& parallel_for,
                          std::vector<float>* grid, std::vector<int>* scratch) {
+  (void)scratch;
   if (width <= 0 || height <= 0 || width > kMaxSdfDim || height > kMaxSdfDim) {
     return;
   }
-  std::vector<int> local_scratch;
-  std::vector<int>& down_all = scratch != nullptr ? *scratch : local_scratch;
-  down_all.resize(static_cast<std::size_t>(width) * height);
-  constexpr int kColBlock = 64;
+  constexpr int kColBlock = 16;
   const int num_blocks = (width + kColBlock - 1) / kColBlock;
   RunScanlines(0, num_blocks, parallel_for, [&](int block) {
     const int x0 = block * kColBlock;
     const int bw = std::min(kColBlock, width - x0);
     // Top-down sweep: last[c] = row of the latest feature at or above y
-    // (-1 = none yet); d[c] receives the distance to it, or -1.
+    // (-1 = none yet); down[y * bw + c] receives the distance to it, or -1.
+    // height <= kMaxSdfDim (960) fits comfortably in int16_t.
+    std::array<std::int16_t, kMaxSdfDim * kColBlock> down;
     std::array<int, kColBlock> last;
     last.fill(-1);
-    int* down = down_all.data() + static_cast<std::size_t>(x0) * height;
     for (int y = 0; y < height; ++y) {
       const float* row =
           grid->data() + static_cast<std::size_t>(y) * width + x0;
-      int* d = down + static_cast<std::size_t>(y) * bw;
+      std::int16_t* d = down.data() + static_cast<std::size_t>(y) * bw;
       for (int c = 0; c < bw; ++c) {
         if (row[c] < 1e18f) {
           last[c] = y;
         }
-        d[c] = last[c] < 0 ? -1 : y - last[c];
+        d[c] = static_cast<std::int16_t>(last[c] < 0 ? -1 : y - last[c]);
       }
     }
     // Bottom-up sweep: next[c] = row of the nearest feature at or below y.
@@ -842,7 +1201,7 @@ void DistanceTransform2D(int width, int height,
     next.fill(-1);
     for (int y = height - 1; y >= 0; --y) {
       float* row = grid->data() + static_cast<std::size_t>(y) * width + x0;
-      const int* d = down + static_cast<std::size_t>(y) * bw;
+      const std::int16_t* d = down.data() + static_cast<std::size_t>(y) * bw;
       for (int c = 0; c < bw; ++c) {
         if (d[c] == 0) {
           next[c] = y;
@@ -881,11 +1240,20 @@ struct CoarseSignedDistanceField {
   // Grid size in cells.
   int width = 0;
   int height = 0;
-  // Canonical px per cell side.
+  // Canonical px per cell side, cached reciprocal, and power-of-two flag.
   int step = 1;
+  float inv_step = 1.0f;
+  bool pow2_step = true;
+  float max_gx = 0.0f;
+  float max_gy = 0.0f;
   // Canonical px of the grid's (0, 0) corner (the canvas origin).
   float origin_x = 0.0f;
   float origin_y = 0.0f;
+  // Tight cell bounding box of inside cells (max_inside_gx < 0 when empty).
+  int min_inside_gx = 0;
+  int max_inside_gx = -1;
+  int min_inside_gy = 0;
+  int max_inside_gy = -1;
   // Row-major, width x height, px. +1e6 everywhere when the matte is empty,
   // -1e6 everywhere when it covers the whole grid.
   std::vector<float> signed_dist_px;
@@ -894,56 +1262,50 @@ struct CoarseSignedDistanceField {
   // and UHD cases) use an exact reciprocal multiply instead of a division.
   // The reciprocal is a power of two, so the multiply rounds exactly like
   // the division would.
-  float ToGrid(float d) const {
-    if ((step & (step - 1)) == 0) {
-      return d * (1.0f / static_cast<float>(step));
-    }
-    return d / static_cast<float>(step);
+  inline float ToGrid(float d) const {
+    return pow2_step ? d * inv_step : d / static_cast<float>(step);
   }
 
   // Bilinear signed distance in px at canonical px (px, py). Cell centers sit
   // at (g + 0.5) * step; queries off the grid clamp to the border cells. An
   // empty field returns 1e6 (far outside). Called from workers.
-  float SamplePx(float px, float py) const {
+  inline float SamplePx(float px, float py) const {
     if (width <= 0 || height <= 0) {
       return 1e6f;
     }
-    const float gx = Clamp(ToGrid(px - origin_x) - 0.5f, 0.0f,
-                           static_cast<float>(width - 1));
-    const float gy = Clamp(ToGrid(py - origin_y) - 0.5f, 0.0f,
-                           static_cast<float>(height - 1));
+    const float gx = Clamp(ToGrid(px - origin_x) - 0.5f, 0.0f, max_gx);
+    const float gy = Clamp(ToGrid(py - origin_y) - 0.5f, 0.0f, max_gy);
     const int x0 = static_cast<int>(std::floor(gx));
     const int y0 = static_cast<int>(std::floor(gy));
-    const int x1 = std::min(width - 1, x0 + 1);
-    const int y1 = std::min(height - 1, y0 + 1);
+    const int x1 = x0 + 1 < width ? x0 + 1 : x0;
     const float fx = gx - static_cast<float>(x0);
     const float fy = gy - static_cast<float>(y0);
 
-    const float d00 = signed_dist_px[static_cast<std::size_t>(y0) * width + x0];
-    const float d10 = signed_dist_px[static_cast<std::size_t>(y0) * width + x1];
-    const float d01 = signed_dist_px[static_cast<std::size_t>(y1) * width + x0];
-    const float d11 = signed_dist_px[static_cast<std::size_t>(y1) * width + x1];
-    return Lerp(Lerp(d00, d10, fx), Lerp(d01, d11, fx), fy);
+    const float* row0 =
+        signed_dist_px.data() + static_cast<std::size_t>(y0) * width;
+    const float* row1 = (y0 + 1 < height) ? (row0 + width) : row0;
+    return Lerp(Lerp(row0[x0], row0[x1], fx), Lerp(row1[x0], row1[x1], fx), fy);
   }
 };
 
 // Builds the subject's CoarseSignedDistanceField over `canvas_bounds`.
 //
-// 1. Grid: step = smallest integer that fits the canvas in 960 x 540 cells
-//    (2 at 1080p, 4 at UHD). Each cell samples the subject at its center;
-//    alpha >= 0.45 (near 50%, so the zero level sits on the visible edge)
-//    counts as inside. With `ignore_shadow`, near-black semi-transparent
-//    samples (RGB <= 1.5% of alpha, alpha < 0.985: the baked drop shadow of
-//    a Paper Cutout FX clip) count as outside.
-// 2. Two exact squared EDTs: distance to the nearest inside cell
-//    (outside_sq) and to the nearest outside cell (inside_sq).
-// 3. Signed px: sqrt(osq) * step - step / 2 outside, the negated inside
-//    distance inside; the half-cell shift puts the zero level between the
-//    centers of the last inside and first outside cells. +-1e6 when the
-//    matte is empty or full.
+// Fused three-pass exact Euclidean signed distance transform (bit-identical to
+// running two separate DistanceTransform2D passes and combining):
+// 1. Matte pass (parallel rows): thresholds each cell into a 1-byte binary
+//    mask (`alpha >= 0.45`, excluding baked shadows when `ignore_shadow` is
+//    set) and records the tight inside-cell bounding box. When no chroma key
+//    or shadow detection is active, reads only the alpha channel. Empty or
+//    full mattes fill +-1e6 directly and skip the EDT passes.
+// 2. Column pass (parallel 16-column blocks, L1-resident int16_t stack
+//    scratch): sweeps top-down and bottom-up to compute the nearest opposite-
+//    class vertical distance for every cell in a single 1 MB int16_t buffer.
+// 3. Fused row pass (parallel rows): runs DistanceTransform1D for both outer
+//    and inner squared distances in L1 stack buffers and writes the final
+//    signed pixel distances directly into `sdf.signed_dist_px`.
 //
 // Runs on the render thread before the pixel loop; each phase fans out
-// through `parallel_for` (each worker writes its own grid rows).
+// through `parallel_for`.
 CoarseSignedDistanceField BuildSubjectSignedDistanceField(
     const CutoutParams& params, const SubjectTransform& subj_xf,
     const ImageView& source, const PixelRect& canvas_bounds,
@@ -954,58 +1316,242 @@ CoarseSignedDistanceField BuildSubjectSignedDistanceField(
 
   CoarseSignedDistanceField sdf;
   sdf.step = step;
+  sdf.inv_step = 1.0f / static_cast<float>(step);
+  sdf.pow2_step = (step & (step - 1)) == 0;
   sdf.width = std::max(1, (cw + step - 1) / step);
   sdf.height = std::max(1, (ch + step - 1) / step);
+  sdf.max_gx = static_cast<float>(sdf.width - 1);
+  sdf.max_gy = static_cast<float>(sdf.height - 1);
   sdf.origin_x = static_cast<float>(canvas_bounds.x1);
   sdf.origin_y = static_cast<float>(canvas_bounds.y1);
 
-  const std::size_t total = static_cast<std::size_t>(sdf.width) * sdf.height;
-  std::vector<float> outside_sq(total, 1e20f);
-  std::vector<float> inside_sq(total, 1e20f);
+  const int w = sdf.width;
+  const int h = sdf.height;
+  const std::size_t total = static_cast<std::size_t>(w) * h;
+  std::vector<std::uint8_t> mask(total);
+  std::vector<int> row_min_gx(static_cast<std::size_t>(h), w);
+  std::vector<int> row_max_gx(static_cast<std::size_t>(h), -1);
+  std::vector<std::uint8_t> row_has_out(static_cast<std::size_t>(h), 0);
 
-  RunScanlines(0, sdf.height, parallel_for, [&](int gy) {
-    const float py = sdf.origin_y +
-                     (static_cast<float>(gy) + 0.5f) * static_cast<float>(step);
-    for (int gx = 0; gx < sdf.width; ++gx) {
-      const float px = sdf.origin_x + (static_cast<float>(gx) + 0.5f) *
-                                          static_cast<float>(step);
-      const RgbaColor sample =
-          EvaluateSubjectAtCanonicalPx(params, subj_xf, source, px, py);
-      const std::size_t idx = static_cast<std::size_t>(gy) * sdf.width + gx;
-      const bool is_shadow_px =
-          ignore_shadow && sample.a < 0.985f &&
-          std::max({sample.r, sample.g, sample.b}) <= 0.015f * sample.a;
-      if (!is_shadow_px && sample.a >= 0.45f) {
-        outside_sq[idx] = 0.0f;
-      } else {
-        inside_sq[idx] = 0.0f;
+  const float step_f = static_cast<float>(step);
+  const bool alpha_only =
+      !ignore_shadow && !params.enable_chroma_key && !subj_xf.use_demo;
+  const bool chroma_only =
+      !ignore_shadow && params.enable_chroma_key && !subj_xf.use_demo;
+  const float placed_cx = subj_xf.cx_canvas + subj_xf.offset_x_px;
+  const float placed_cy = subj_xf.cy_canvas + subj_xf.offset_y_px;
+
+  RunScanlines(0, h, parallel_for, [&](int gy) {
+    const float py = sdf.origin_y + (static_cast<float>(gy) + 0.5f) * step_f;
+    std::uint8_t* mask_row = mask.data() + static_cast<std::size_t>(gy) * w;
+    int r_min = w;
+    int r_max = -1;
+    std::uint8_t has_out = 0;
+    if (alpha_only) {
+      const float dy = py - placed_cy;
+      for (int gx = 0; gx < w; ++gx) {
+        const float px =
+            sdf.origin_x + (static_cast<float>(gx) + 0.5f) * step_f;
+        const float dx = px - placed_cx;
+        const float rx =
+            (dx * subj_xf.cos_a - dy * subj_xf.sin_a) * subj_xf.inv_scale +
+            subj_xf.cx_canvas;
+        const float ry =
+            (dx * subj_xf.sin_a + dy * subj_xf.cos_a) * subj_xf.inv_scale +
+            subj_xf.cy_canvas;
+        const float sx =
+            subj_xf.src_rod_x1 + (rx - subj_xf.origin_x) * subj_xf.rod_scale_x;
+        const float sy =
+            subj_xf.src_rod_y1 + (ry - subj_xf.origin_y) * subj_xf.rod_scale_y;
+        const float a = SampleAlphaBilinearTransparentOutside(source, sx, sy);
+        if (a >= 0.45f) {
+          mask_row[gx] = 1;
+          r_min = std::min(r_min, gx);
+          r_max = gx;
+        } else {
+          mask_row[gx] = 0;
+          has_out = 1;
+        }
+      }
+    } else if (chroma_only) {
+      const float dy = py - placed_cy;
+      for (int gx = 0; gx < w; ++gx) {
+        const float px =
+            sdf.origin_x + (static_cast<float>(gx) + 0.5f) * step_f;
+        const float dx = px - placed_cx;
+        const float rx =
+            (dx * subj_xf.cos_a - dy * subj_xf.sin_a) * subj_xf.inv_scale +
+            subj_xf.cx_canvas;
+        const float ry =
+            (dx * subj_xf.sin_a + dy * subj_xf.cos_a) * subj_xf.inv_scale +
+            subj_xf.cy_canvas;
+        const float sx =
+            subj_xf.src_rod_x1 + (rx - subj_xf.origin_x) * subj_xf.rod_scale_x;
+        const float sy =
+            subj_xf.src_rod_y1 + (ry - subj_xf.origin_y) * subj_xf.rod_scale_y;
+        const RgbaColor raw = subj_xf.sample_fn(source, sx, sy);
+        if (EvaluateChromaKeyAlpha(subj_xf.chroma_key, raw) >= 0.45f) {
+          mask_row[gx] = 1;
+          r_min = std::min(r_min, gx);
+          r_max = gx;
+        } else {
+          mask_row[gx] = 0;
+          has_out = 1;
+        }
+      }
+    } else {
+      for (int gx = 0; gx < w; ++gx) {
+        const float px =
+            sdf.origin_x + (static_cast<float>(gx) + 0.5f) * step_f;
+        const RgbaColor sample =
+            EvaluateSubjectAtCanonicalPx(params, subj_xf, source, px, py);
+        const bool is_shadow_px =
+            ignore_shadow && sample.a < 0.985f &&
+            std::max({sample.r, sample.g, sample.b}) <= 0.015f * sample.a;
+        if (!is_shadow_px && sample.a >= 0.45f) {
+          mask_row[gx] = 1;
+          r_min = std::min(r_min, gx);
+          r_max = gx;
+        } else {
+          mask_row[gx] = 0;
+          has_out = 1;
+        }
+      }
+    }
+    row_min_gx[static_cast<std::size_t>(gy)] = r_min;
+    row_max_gx[static_cast<std::size_t>(gy)] = r_max;
+    row_has_out[static_cast<std::size_t>(gy)] = has_out;
+  });
+
+  int min_gx = w;
+  int max_gx = -1;
+  int min_gy = h;
+  int max_gy = -1;
+  bool any_out = false;
+  for (int gy = 0; gy < h; ++gy) {
+    if (row_has_out[static_cast<std::size_t>(gy)] != 0) {
+      any_out = true;
+    }
+    if (row_max_gx[static_cast<std::size_t>(gy)] >= 0) {
+      min_gx = std::min(min_gx, row_min_gx[static_cast<std::size_t>(gy)]);
+      max_gx = std::max(max_gx, row_max_gx[static_cast<std::size_t>(gy)]);
+      min_gy = std::min(min_gy, gy);
+      max_gy = gy;
+    }
+  }
+  sdf.min_inside_gx = min_gx;
+  sdf.max_inside_gx = max_gx;
+  sdf.min_inside_gy = min_gy;
+  sdf.max_inside_gy = max_gy;
+
+  sdf.signed_dist_px.resize(total);
+  if (max_gx < 0) {
+    RunScanlines(0, h, parallel_for, [&](int gy) {
+      float* dst = sdf.signed_dist_px.data() + static_cast<std::size_t>(gy) * w;
+      std::fill_n(dst, w, 1e6f);
+    });
+    return sdf;
+  }
+  if (!any_out) {
+    RunScanlines(0, h, parallel_for, [&](int gy) {
+      float* dst = sdf.signed_dist_px.data() + static_cast<std::size_t>(gy) * w;
+      std::fill_n(dst, w, -1e6f);
+    });
+    return sdf;
+  }
+
+  // Pass 2: column sweep for both classes simultaneously. For each cell,
+  // col_dist stores the vertical distance (cells, or -1 if none in column) to
+  // the nearest opposite-class cell; the same-class vertical distance is 0.
+  std::vector<std::int16_t> col_dist(total);
+  constexpr int kColBlock = 16;
+  const int num_blocks = (w + kColBlock - 1) / kColBlock;
+  RunScanlines(0, num_blocks, parallel_for, [&](int block) {
+    const int x0 = block * kColBlock;
+    const int bw = std::min(kColBlock, w - x0);
+    std::array<std::int16_t, kMaxSdfDim * kColBlock> down;
+    std::array<int, kColBlock> last_in;
+    std::array<int, kColBlock> last_out;
+    last_in.fill(-1);
+    last_out.fill(-1);
+    for (int y = 0; y < h; ++y) {
+      const std::uint8_t* m =
+          mask.data() + static_cast<std::size_t>(y) * w + x0;
+      std::int16_t* d = down.data() + static_cast<std::size_t>(y) * bw;
+      for (int c = 0; c < bw; ++c) {
+        if (m[c] != 0) {
+          last_in[c] = y;
+          d[c] =
+              static_cast<std::int16_t>(last_out[c] < 0 ? -1 : y - last_out[c]);
+        } else {
+          last_out[c] = y;
+          d[c] =
+              static_cast<std::int16_t>(last_in[c] < 0 ? -1 : y - last_in[c]);
+        }
+      }
+    }
+    std::array<int, kColBlock> next_in;
+    std::array<int, kColBlock> next_out;
+    next_in.fill(-1);
+    next_out.fill(-1);
+    for (int y = h - 1; y >= 0; --y) {
+      const std::uint8_t* m =
+          mask.data() + static_cast<std::size_t>(y) * w + x0;
+      const std::int16_t* d = down.data() + static_cast<std::size_t>(y) * bw;
+      std::int16_t* cd = col_dist.data() + static_cast<std::size_t>(y) * w + x0;
+      for (int c = 0; c < bw; ++c) {
+        int best = d[c];
+        if (m[c] != 0) {
+          next_in[c] = y;
+          if (next_out[c] >= 0 && (best < 0 || next_out[c] - y < best)) {
+            best = next_out[c] - y;
+          }
+        } else {
+          next_out[c] = y;
+          if (next_in[c] >= 0 && (best < 0 || next_in[c] - y < best)) {
+            best = next_in[c] - y;
+          }
+        }
+        cd[c] = static_cast<std::int16_t>(best);
       }
     }
   });
 
-  std::vector<int> dt_scratch;
-  DistanceTransform2D(sdf.width, sdf.height, parallel_for, &outside_sq,
-                      &dt_scratch);
-  DistanceTransform2D(sdf.width, sdf.height, parallel_for, &inside_sq,
-                      &dt_scratch);
-
-  sdf.signed_dist_px.resize(total);
-  const float half_step = 0.5f * static_cast<float>(step);
-  const float step_f = static_cast<float>(step);
-  RunScanlines(0, sdf.height, parallel_for, [&](int gy) {
-    const std::size_t row_off = static_cast<std::size_t>(gy) * sdf.width;
-    for (int gx = 0; gx < sdf.width; ++gx) {
-      const std::size_t i = row_off + gx;
-      const float osq = outside_sq[i];
-      const float isq = inside_sq[i];
-      if (osq >= 1e18f) {
-        sdf.signed_dist_px[i] = 1e6f;
-      } else if (isq >= 1e18f) {
-        sdf.signed_dist_px[i] = -1e6f;
-      } else if (osq > 0.0f) {
-        sdf.signed_dist_px[i] = std::sqrt(osq) * step_f - half_step;
+  // Pass 3: fused row 1D transforms + signed sqrt combine in L1 stack buffers.
+  const float half_step = 0.5f * step_f;
+  RunScanlines(0, h, parallel_for, [&](int gy) {
+    const std::size_t row_off = static_cast<std::size_t>(gy) * w;
+    const std::uint8_t* m = mask.data() + row_off;
+    const std::int16_t* cd = col_dist.data() + row_off;
+    std::array<float, kMaxSdfDim> out_in;
+    std::array<float, kMaxSdfDim> in_in;
+    std::array<float, kMaxSdfDim> out_sq;
+    std::array<float, kMaxSdfDim> in_sq;
+    std::array<int, kMaxSdfDim> v;
+    std::array<std::int64_t, kMaxSdfDim + 1> z_num;
+    std::array<std::int64_t, kMaxSdfDim + 1> z_den;
+    for (int gx = 0; gx < w; ++gx) {
+      const float opp_sq =
+          cd[gx] < 0 ? 1e20f
+                     : static_cast<float>(cd[gx]) * static_cast<float>(cd[gx]);
+      if (m[gx] != 0) {
+        out_in[gx] = 0.0f;
+        in_in[gx] = opp_sq;
       } else {
-        sdf.signed_dist_px[i] = -(std::sqrt(isq) * step_f - half_step);
+        out_in[gx] = opp_sq;
+        in_in[gx] = 0.0f;
+      }
+    }
+    DistanceTransform1D(out_in.data(), w, v.data(), z_num.data(), z_den.data(),
+                        out_sq.data());
+    DistanceTransform1D(in_in.data(), w, v.data(), z_num.data(), z_den.data(),
+                        in_sq.data());
+    float* dst = sdf.signed_dist_px.data() + row_off;
+    for (int gx = 0; gx < w; ++gx) {
+      if (m[gx] == 0) {
+        dst[gx] = std::sqrt(out_sq[gx]) * step_f - half_step;
+      } else {
+        dst[gx] = -(std::sqrt(in_sq[gx]) * step_f - half_step);
       }
     }
   });
@@ -1079,34 +1625,6 @@ CutoutAnimState ComputeCutoutAnimState(const CutoutParams& params, float cw,
   state.sin_m = std::sin(master_rad);
   state.inv_m_scale = 1.0f / std::max(0.01f, params.master_scale);
   return state;
-}
-
-// Inverse-maps output px (x, y) (a pixel center) into canonical paper space
-// (*ux, *uy). Undoes, in reverse order, the forward chain: flips -> master
-// scale/rotation -> master position plus jitter. cw, ch, origin_x,
-// origin_y describe the canvas in canonical px. Called per pixel from
-// parallel_for workers.
-void MapOutputToPaperCanonical(const CutoutParams& params,
-                               const CutoutAnimState& anim, float cw, float ch,
-                               float origin_x, float origin_y, float x, float y,
-                               float* ux, float* uy) {
-  const float cx_out = origin_x + params.master_pos_x * cw + anim.jitter_dx_px;
-  const float cy_out = origin_y + params.master_pos_y * ch + anim.jitter_dy_px;
-
-  const float dx = x - cx_out;
-  const float dy = y - cy_out;
-
-  float rx = (dx * anim.cos_m - dy * anim.sin_m) * anim.inv_m_scale;
-  float ry = (dx * anim.sin_m + dy * anim.cos_m) * anim.inv_m_scale;
-  if (params.flip_h) {
-    rx = -rx;
-  }
-  if (params.flip_v) {
-    ry = -ry;
-  }
-
-  *ux = origin_x + 0.5f * cw + rx;
-  *uy = origin_y + 0.5f * ch + ry;
 }
 
 // ---------------------------------------------------------------------------
@@ -1398,7 +1916,10 @@ std::vector<float> BuildCleanCutoutAlpha(const ImageView& view,
         const int ny = iy + off[1];
         if (nx >= view.bounds.x1 && nx < view.bounds.x2 &&
             ny >= view.bounds.y1 && ny < view.bounds.y2) {
-          const RgbaColor n = ReadPixel(view, nx, ny);
+          const RgbaColor n = ReadPixelPtr(
+              in_px + static_cast<std::ptrdiff_t>(off[1]) * view.row_bytes +
+                  static_cast<std::ptrdiff_t>(off[0]) * px_bytes,
+              view_depth, view_alpha);
           if (n.a >= 0.99f) {
             local_max = std::max(local_max, std::max({n.r, n.g, n.b}));
           }
@@ -1411,7 +1932,10 @@ std::vector<float> BuildCleanCutoutAlpha(const ImageView& view,
           const int ny = iy + off[1];
           if (nx >= view.bounds.x1 && nx < view.bounds.x2 &&
               ny >= view.bounds.y1 && ny < view.bounds.y2) {
-            const RgbaColor n = ReadPixel(view, nx, ny);
+            const RgbaColor n = ReadPixelPtr(
+                in_px + static_cast<std::ptrdiff_t>(off[1]) * view.row_bytes +
+                    static_cast<std::ptrdiff_t>(off[0]) * px_bytes,
+                view_depth, view_alpha);
             if (n.a >= 0.99f) {
               local_max = std::max(local_max, std::max({n.r, n.g, n.b}));
             }
@@ -1649,11 +2173,11 @@ struct SheetGeometry {
 
   // Signed distance to the matte edge (negative inside).
   // (ux, uy) are canonical px.
-  float DistPx(float ux, float uy) const {
+  inline float DistPx(float ux, float uy) const {
     if (analytic_box) {
       const float dx = std::abs(ux - cx) - half_w;
       const float dy = std::abs(uy - cy) - half_h;
-      // Same values as the usual box SDF; hypot only runs near the corners.
+      // Same values as the usual box SDF; hypot only runs near the 4 corners.
       if (dx <= 0.0f || dy <= 0.0f) {
         return std::max(dx, dy);
       }
@@ -1703,22 +2227,10 @@ SheetGeometry SheetFromSdf(const CoarseSignedDistanceField& sdf,
                            float grow_px) {
   SheetGeometry g;
   g.sdf = &sdf;
-  int min_gx = sdf.width;
-  int max_gx = -1;
-  int min_gy = sdf.height;
-  int max_gy = -1;
-  for (int gy = 0; gy < sdf.height; ++gy) {
-    const float* row =
-        sdf.signed_dist_px.data() + static_cast<std::size_t>(gy) * sdf.width;
-    for (int gx = 0; gx < sdf.width; ++gx) {
-      if (row[gx] <= 0.0f) {
-        min_gx = std::min(min_gx, gx);
-        max_gx = std::max(max_gx, gx);
-        min_gy = std::min(min_gy, gy);
-        max_gy = std::max(max_gy, gy);
-      }
-    }
-  }
+  const int min_gx = sdf.min_inside_gx;
+  const int max_gx = sdf.max_inside_gx;
+  const int min_gy = sdf.min_inside_gy;
+  const int max_gy = sdf.max_inside_gy;
   if (max_gx < 0) {
     return g;
   }
@@ -2107,13 +2619,15 @@ FoldPolygon FoldedFlapBounds(const FoldLayout& layout, const FoldHinge& h,
 // Folds the sheet's bounding rectangle, grown by `grow_px`, forward through
 // `layout` (EvalFoldStack unfolds in the reverse order). Stores the
 // sheet-local bounds after folds 0..k in `levels[k + 1]` (`levels[0]` is the
-// flat sheet) and returns the folded pieces: a conservative cover of all the
-// paper, since each flap is replaced by a box around its folded image.
-// Each level is padded by 2 px. Up to 2^count pieces. Serial; runs once per
-// frame per bounds set.
+// flat sheet) and, when `flap_bounds` is non-null, stores the conservative
+// folded-space bounds of the flap created at hinge `k` in `(*flap_bounds)[k]`.
+// Returns the folded pieces: a conservative cover of all the paper, since each
+// flap is replaced by a box around its folded image. Each level is padded by
+// 2 px. Up to 2^count pieces. Serial; runs once per frame per bounds set.
 std::vector<FoldPolygon> FoldSheetBounds(
     const SheetGeometry& sheet, const FoldLayout& layout, float grow_px,
-    std::array<BoundsBox, kMaxFoldHinges + 1>* levels) {
+    std::array<BoundsBox, kMaxFoldHinges + 1>* levels,
+    std::array<BoundsBox, kMaxFoldHinges>* flap_bounds = nullptr) {
   const float hw = sheet.half_w + grow_px;
   const float hh = sheet.half_h + grow_px;
   std::vector<FoldPolygon> pieces;
@@ -2121,6 +2635,8 @@ std::vector<FoldPolygon> FoldSheetBounds(
   pieces.push_back(FoldPolygon{{-hw, -hh}, {hw, -hh}, {hw, hh}, {-hw, hh}});
   std::vector<FoldPolygon> next;
   next.reserve(pieces.capacity());
+  std::vector<FoldPolygon> flap_pieces;
+  flap_pieces.reserve(pieces.capacity());
   const auto same = [](float x, float y, float* ox, float* oy) {
     *ox = x;
     *oy = y;
@@ -2130,6 +2646,7 @@ std::vector<FoldPolygon> FoldSheetBounds(
     const FoldHinge& h = layout.hinges[k];
     if (h.phi > 1e-3f) {
       next.clear();
+      flap_pieces.clear();
       for (const FoldPolygon& piece : pieces) {
         // The stationary side keeps the 1.25 px coverage ramp past the hinge.
         const FoldPolygon stay = ClipToHingeSide(piece, h, 1.0f, 1.5f);
@@ -2138,10 +2655,19 @@ std::vector<FoldPolygon> FoldSheetBounds(
         }
         const FoldPolygon flap = ClipToHingeSide(piece, h, -1.0f, 0.0f);
         if (flap.size() >= 3) {
-          next.push_back(FoldedFlapBounds(layout, h, flap));
+          const FoldPolygon folded = FoldedFlapBounds(layout, h, flap);
+          next.push_back(folded);
+          if (flap_bounds != nullptr) {
+            flap_pieces.push_back(folded);
+          }
         }
       }
       std::swap(pieces, next);
+      if (flap_bounds != nullptr) {
+        (*flap_bounds)[k] = BoundsOfPieces(flap_pieces, 2.0f, same);
+      }
+    } else if (flap_bounds != nullptr) {
+      (*flap_bounds)[k] = {1e30f, 1e30f, -1e30f, -1e30f};
     }
     (*levels)[k + 1] = BoundsOfPieces(pieces, 2.0f, same);
   }
@@ -2205,8 +2731,24 @@ struct FoldShadeContext {
   // Points outside see no paper, which prunes the folded-layer recursion.
   std::array<BoundsBox, kMaxFoldHinges + 1> stack_bounds;
   std::array<BoundsBox, kMaxFoldHinges + 1> coverage_bounds;
+  // Folded-space bounds of hinge k's flap alone (paper and soft coverage),
+  // pruning unnecessary flap recursions on stationary-sheet pixels.
+  std::array<BoundsBox, kMaxFoldHinges> folded_flap_bounds;
+  std::array<BoundsBox, kMaxFoldHinges> folded_cov_flap_bounds;
   // FlapLight per hinge, indexed [k][toward_viewer]; ConfigureFoldLight.
   std::array<std::array<float, 2>, kMaxFoldHinges> flap_light = {};
+  // Precomputed noise parameters and cached scalar flags/strengths.
+  PaperNoiseParams noise_params;
+  bool has_grain = true;
+  bool has_crease = true;
+  bool has_hinge_crease = true;
+  float grain_str = 0.35f;
+  float crease_k = 0.153f;
+  float hinge_k = 0.45f;
+  float media_overlay_clamped = 0.24f;
+  float crease_band_hi = 13.2f;
+  float crease_band_hi_wobble = 14.8f;
+  float crease_band_ridge = 5.4f;
 };
 
 // Lambert shading of the visible flap face relative to a flat sheet.
@@ -2252,7 +2794,7 @@ void ConfigureFoldLight(float shadow_angle_deg, FoldShadeContext* ctx) {
 
 // Flat coordinates of the flap point seen at (d, t) from hinge `h`: `d` px
 // past the hinge for an open flap, or `-d` px back over the stationary side
-// for a folded-over flap.
+// for a folded-over flap. Returns the unfolded distance `s` from the hinge.
 //
 // Inverts the hinge rotation: projected distance d maps to flat distance
 // s = d / cos(phi) (open) or -d / -cos(phi) (folded over), with the cosine
@@ -2260,9 +2802,9 @@ void ConfigureFoldLight(float shadow_angle_deg, FoldShadeContext* ctx) {
 // s * sin(phi) above or below the sheet (+3 px for folded-over layers so
 // they never coincide), and the tangential coordinate is divided by the
 // perspective magnification 1 + persp_k * lift (floored at 0.5).
-void UnfoldFlapPoint(const FoldLayout& layout, const FoldHinge& h, float d,
-                     float t, bool folded_over, bool toward_viewer, float* xf,
-                     float* yf) {
+inline float UnfoldFlapPoint(const FoldLayout& layout, const FoldHinge& h,
+                             float d, float t, bool folded_over,
+                             bool toward_viewer, float* xf, float* yf) {
   const float s = folded_over ? std::max(0.0f, -d) / std::max(0.03f, -h.cos_phi)
                               : d / std::max(0.03f, h.cos_phi);
   const float lift = (s * h.sin_phi + (folded_over ? 3.0f : 0.0f)) *
@@ -2270,6 +2812,7 @@ void UnfoldFlapPoint(const FoldLayout& layout, const FoldHinge& h, float d,
   const float tf = t / std::max(0.5f, 1.0f + layout.persp_k * lift);
   *xf = h.px + s * h.nx + tf * h.tx;
   *yf = h.py + s * h.ny + tf * h.ty;
+  return s;
 }
 
 // Union coverage of every paper layer at sheet-local (x, y), for shadows.
@@ -2278,8 +2821,9 @@ void UnfoldFlapPoint(const FoldLayout& layout, const FoldHinge& h, float d,
 // hinges 0..k; back_side flips valley and mountain. Returns paper coverage
 // in [0, 1] with a soft_px edge; overlapping layers combine as a union
 // (a + b - a * b). Folded-over hinges recurse into the flap and the sheet
-// beneath (depth <= kMaxFoldHinges); coverage_bounds prunes empty regions.
-// Called per pixel from parallel_for workers.
+// beneath (depth <= kMaxFoldHinges); coverage_bounds and
+// folded_cov_flap_bounds prune empty regions. Called per pixel from
+// parallel_for workers.
 float EvalFoldCoverage(const FoldShadeContext& ctx, int k, float x, float y,
                        bool back_side, float soft_px) {
   for (; k >= 0; --k) {
@@ -2290,11 +2834,13 @@ float EvalFoldCoverage(const FoldShadeContext& ctx, int k, float x, float y,
     if (h.phi <= 1e-3f) {
       continue;
     }
-    const float d = (x - h.px) * h.nx + (y - h.py) * h.ny;
-    const float t = (x - h.px) * h.tx + (y - h.py) * h.ty;
+    const float dx = x - h.px;
+    const float dy = y - h.py;
+    const float d = dx * h.nx + dy * h.ny;
     const bool toward_viewer = h.valley != back_side;
     if (h.cos_phi >= 0.0f) {
       if (d > 0.0f) {
+        const float t = dx * h.tx + dy * h.ty;
         UnfoldFlapPoint(*ctx.layout, h, d, t, false, toward_viewer, &x, &y);
       }
       continue;
@@ -2303,6 +2849,13 @@ float EvalFoldCoverage(const FoldShadeContext& ctx, int k, float x, float y,
       return 0.0f;
     }
     const float cov = Smoothstep(1.25f, -1.25f, d);
+    if (!ctx.folded_cov_flap_bounds[k].Contains(x, y)) {
+      if (cov >= 1.0f) {
+        continue;
+      }
+      return cov * EvalFoldCoverage(ctx, k - 1, x, y, back_side, soft_px);
+    }
+    const float t = dx * h.tx + dy * h.ty;
     float xf = 0.0f;
     float yf = 0.0f;
     UnfoldFlapPoint(*ctx.layout, h, d, t, true, toward_viewer, &xf, &yf);
@@ -2359,70 +2912,90 @@ void CenterFoldedPacket(const FoldShadeContext& ctx, float openness,
       (layout->rot_sin * cx + layout->rot_cos * cy) * layout->scale;
 }
 
-// Darkened valley and lit ridge along the hinge lines, with a hand-made wobble.
-// (x, y) are flat sheet-local px; nu_x/nu_y feed the +-1.6 px wobble noise.
-// Returns a brightness multiplier (1 away from hinges): per hinge, up to 26%
-// darker in the valley and 9% brighter on the ridge at full strength. The
-// first loop is a cheap early-out when every hinge is out of reach.
-float HingeCreaseMarks(const FoldShadeContext& ctx, float x, float y,
-                       float nu_x, float nu_y) {
-  if (ctx.hinge_crease <= 1e-3f || ctx.crease_strength <= 1e-3f) {
-    return 1.0f;
-  }
-  const FoldLayout& layout = *ctx.layout;
-  const float band = ctx.crease_band_px;
-  float nearest = 1e9f;
-  for (int j = 0; j < layout.count; ++j) {
-    const FoldHinge& h = layout.hinges[j];
-    nearest =
-        std::min(nearest, std::abs((x - h.px) * h.nx + (y - h.py) * h.ny));
-  }
-  if (nearest > band * 2.2f + 1.6f) {
-    return 1.0f;
-  }
+// Cold path of HingeCreaseMarks: evaluates the hand-made wobble noise and
+// valley/ridge shading only for pixels within reach of at least one hinge.
+PAPERCRAFT_NOINLINE float HingeCreaseMarksSlow(
+    const FoldShadeContext& ctx, PaperNoiseCache* cache,
+    const float signed_d[kMaxFoldHinges], int count, float nu_x, float nu_y) {
   const float wobble =
-      (ValueNoise2D(nu_x * 18.0f, nu_y * 18.0f, ctx.seed + 313u) - 0.5f) * 3.2f;
-  const float k = ctx.crease_strength * ctx.hinge_crease;
+      (cache->hinge_wobble.Eval(nu_x * 18.0f, nu_y * 18.0f,
+                                ctx.noise_params.hinge_wobble_seed) -
+       0.5f) *
+      3.2f;
+  const float band = ctx.crease_band_px;
+  const float band_hi = ctx.crease_band_hi;
+  const float band_ridge = ctx.crease_band_ridge;
+  const float k = ctx.hinge_k;
   float mul = 1.0f;
-  for (int j = 0; j < layout.count; ++j) {
-    const FoldHinge& h = layout.hinges[j];
-    const float hd = std::abs((x - h.px) * h.nx + (y - h.py) * h.ny + wobble);
-    if (hd < band * 2.2f) {
+  for (int j = 0; j < count; ++j) {
+    const float hd = std::abs(signed_d[j] + wobble);
+    if (hd < band_hi) {
       const float valley = Smoothstep(band, 0.0f, hd);
-      const float ridge =
-          Smoothstep(band * 2.2f, band * 0.9f, hd) * (1.0f - valley);
+      const float ridge = Smoothstep(band_hi, band_ridge, hd) * (1.0f - valley);
       mul *= 1.0f + k * (-0.26f * valley + 0.09f * ridge);
     }
   }
   return mul;
 }
 
+// Darkened valley and lit ridge along the hinge lines, with a hand-made wobble.
+// (x, y) are flat sheet-local px; nu_x/nu_y feed the +-1.6 px wobble noise.
+// Returns a brightness multiplier (1 away from hinges): per hinge, up to 26%
+// darker in the valley and 9% brighter on the ridge at full strength. Most
+// pixels sit far from every hinge and return 1.0 inline; the rare near-hinge
+// pixels dispatch to HingeCreaseMarksSlow.
+inline float HingeCreaseMarks(const FoldShadeContext& ctx,
+                              PaperNoiseCache* cache, float x, float y,
+                              float nu_x, float nu_y) {
+  if (!ctx.has_hinge_crease) {
+    return 1.0f;
+  }
+  const FoldLayout& layout = *ctx.layout;
+  const int count = layout.count;
+  float signed_d[kMaxFoldHinges];
+  float nearest = 1e9f;
+  for (int j = 0; j < count; ++j) {
+    const FoldHinge& h = layout.hinges[j];
+    const float d = (x - h.px) * h.nx + (y - h.py) * h.ny;
+    signed_d[j] = d;
+    nearest = std::min(nearest, std::abs(d));
+  }
+  if (PAPERCRAFT_UNLIKELY(nearest <= ctx.crease_band_hi_wobble)) {
+    return HingeCreaseMarksSlow(ctx, cache, signed_d, count, nu_x, nu_y);
+  }
+  return 1.0f;
+}
+
 // Fiber-grain brightness multiplier of the folded cardstock at normalized
 // (nu_x, nu_y): Lerp(1, PaperFiberGrain, Grain Strength), or exactly 1 when
-// the grain is off. Per pixel, from parallel_for workers.
-float FoldPaperGrain(const FoldShadeContext& ctx, float nu_x, float nu_y) {
-  return ctx.grain_strength > 1e-3f
+// the grain is off. Uses scanline-coherent `cache`. Per pixel, from workers.
+inline float FoldPaperGrain(const FoldShadeContext& ctx, PaperNoiseCache* cache,
+                            float nu_x, float nu_y) {
+  return ctx.has_grain
              ? Lerp(1.0f,
-                    PaperFiberGrain(nu_x, nu_y, ctx.grain_scale, ctx.seed),
-                    Clamp01(ctx.grain_strength))
+                    EvalFiberGrainCached(ctx.noise_params, cache, nu_x, nu_y),
+                    ctx.grain_str)
              : 1.0f;
 }
 
 // Procedural crease multiplier of the folded cardstock at normalized
 // (nu_x, nu_y): up to 34% darker at full Crease Strength, 1 with creases
-// off. Hinge crease marks are not included (see HingeCreaseMarks).
-float FoldPaperCreaseMul(const FoldShadeContext& ctx, float nu_x, float nu_y) {
+// off. Uses scanline-coherent `cache`. Hinge crease marks are not included.
+inline float FoldPaperCreaseMul(const FoldShadeContext& ctx,
+                                PaperNoiseCache* cache, float nu_x,
+                                float nu_y) {
+  if (!ctx.has_crease) {
+    return 1.0f;
+  }
   const float crease_val =
-      ctx.crease_strength > 1e-3f
-          ? PaperCreaseField(nu_x, nu_y, ctx.crease_scale, ctx.seed + 89u)
-          : 0.0f;
-  return 1.0f - 0.34f * Clamp01(ctx.crease_strength) * crease_val;
+      EvalCreaseFieldCached(ctx.noise_params, cache, nu_x, nu_y);
+  return 1.0f - ctx.crease_k * crease_val;
 }
 
 // Luma bleed-through of premultiplied print `ink` (ink.a > 0) seen from the
 // paper back: the back darkens by up to 14% under black ink, weighted by
 // 0.3 x ink alpha, so the print shows faintly through the cardstock.
-float PrintBleedThrough(const RgbaColor& ink) {
+inline float PrintBleedThrough(const RgbaColor& ink) {
   const float luma = (0.299f * ink.r + 0.587f * ink.g + 0.114f * ink.b) / ink.a;
   return Lerp(1.0f, 0.86f + 0.14f * Clamp01(luma), 0.3f * Clamp01(ink.a));
 }
@@ -2431,9 +3004,9 @@ float PrintBleedThrough(const RgbaColor& ink) {
 // creases x rim x shade x bleed (clamped to [0.2, 1.12]), slightly cooler
 // (G x 0.985, B x 0.95), with coverage `sheet_alpha`. Cutout sheets pass
 // rim = 1 (x 1.0f is exact, so both EvalPaperLeaf modes share this).
-RgbaColor PaperBackColor(const FoldShadeContext& ctx, float grain,
-                         float crease_mul, float rim, float shade, float bleed,
-                         float sheet_alpha) {
+inline RgbaColor PaperBackColor(const FoldShadeContext& ctx, float grain,
+                                float crease_mul, float rim, float shade,
+                                float bleed, float sheet_alpha) {
   const float s =
       Clamp(0.93f * grain * crease_mul * rim * shade * bleed, 0.2f, 1.12f);
   return {Clamp01(ctx.paper_r * s) * sheet_alpha,
@@ -2446,7 +3019,7 @@ RgbaColor PaperBackColor(const FoldShadeContext& ctx, float grain,
 //
 // (x, y) = flat sheet-local px; `shade` = lighting multiplier gathered so
 // far; subject(ux, uy, dist_px) returns premultiplied print color at
-// canonical px. Two modes:
+// canonical px; `cache` is the per-scanline PaperNoiseCache. Two modes:
 //   - cutout_sheet: the clip is already a finished cutout with its own torn
 //     border, so its (clean) alpha is the sheet; only shading and the paper
 //     back are added.
@@ -2455,10 +3028,14 @@ RgbaColor PaperBackColor(const FoldShadeContext& ctx, float grain,
 // The back is paper color x grain x creases x 0.93, slightly cooler
 // (G x 0.985, B x 0.95), with up to 30% luma bleed-through of the print.
 // `rim` brightens the torn edge up to 8% within 3 px (exposed fibers).
-// Leaf of the EvalFoldStack recursion; runs inside parallel_for workers.
+// On the front face, opaque print skips computing paper-collar shading that
+// CompositeOver would discard, and skips grain/crease noise completely when
+// media_overlay is zero. Leaf of the EvalFoldStack recursion; runs inside
+// parallel_for workers.
 template <typename SubjectFn>
-RgbaColor EvalPaperLeaf(const FoldShadeContext& ctx, float x, float y,
-                        bool back_side, float shade, const SubjectFn& subject) {
+RgbaColor EvalPaperLeaf(const FoldShadeContext& ctx, PaperNoiseCache* cache,
+                        float x, float y, bool back_side, float shade,
+                        const SubjectFn& subject) {
   const float ux = ctx.sheet->cx + x;
   const float uy = ctx.sheet->cy + y;
   const float dist_px = ctx.sheet->DistPx(ux, uy);
@@ -2472,11 +3049,12 @@ RgbaColor EvalPaperLeaf(const FoldShadeContext& ctx, float x, float y,
     }
     const float nu_x = (ux - ctx.origin_x) / ctx.min_dim;
     const float nu_y = (uy - ctx.origin_y) / ctx.min_dim;
-    const float hinge_mul = HingeCreaseMarks(ctx, x, y, nu_x, nu_y);
+    const float hinge_mul = HingeCreaseMarks(ctx, cache, x, y, nu_x, nu_y);
     if (back_side) {
       const float sheet_alpha = Clamp01(ink.a);
-      const float grain = FoldPaperGrain(ctx, nu_x, nu_y);
-      const float crease_mul = FoldPaperCreaseMul(ctx, nu_x, nu_y) * hinge_mul;
+      const float grain = FoldPaperGrain(ctx, cache, nu_x, nu_y);
+      const float crease_mul =
+          FoldPaperCreaseMul(ctx, cache, nu_x, nu_y) * hinge_mul;
       // No rim: the clip's own torn border is the sheet edge.
       return PaperBackColor(ctx, grain, crease_mul, 1.0f, shade,
                             PrintBleedThrough(ink), sheet_alpha);
@@ -2492,8 +3070,7 @@ RgbaColor EvalPaperLeaf(const FoldShadeContext& ctx, float x, float y,
   const float nu_y = (uy - ctx.origin_y) / ctx.min_dim;
   const float tear_n =
       (ctx.tear_amp_px > 0.01f && std::abs(base_edge) <= ctx.tear_amp_px + 3.1f)
-          ? TearEdgeNoise(nu_x, nu_y, ctx.tear_frequency, ctx.tear_detail,
-                          ctx.tear_seed)
+          ? EvalTearNoiseCached(ctx.noise_params, cache, nu_x, nu_y)
           : 0.0f;
   const float edge_sdf = base_edge - ctx.tear_amp_px * tear_n;
   const float sheet_alpha = Smoothstep(1.2f, -1.2f, edge_sdf);
@@ -2501,12 +3078,11 @@ RgbaColor EvalPaperLeaf(const FoldShadeContext& ctx, float x, float y,
     return {};
   }
 
-  const float grain = FoldPaperGrain(ctx, nu_x, nu_y);
-  const float crease_mul = FoldPaperCreaseMul(ctx, nu_x, nu_y) *
-                           HingeCreaseMarks(ctx, x, y, nu_x, nu_y);
-  const float rim = 1.0f + 0.08f * Smoothstep(3.0f, 0.0f, std::abs(edge_sdf));
-
   if (back_side) {
+    const float grain = FoldPaperGrain(ctx, cache, nu_x, nu_y);
+    const float crease_mul = FoldPaperCreaseMul(ctx, cache, nu_x, nu_y) *
+                             HingeCreaseMarks(ctx, cache, x, y, nu_x, nu_y);
+    const float rim = 1.0f + 0.08f * Smoothstep(3.0f, 0.0f, std::abs(edge_sdf));
     const RgbaColor ink = subject(ux, uy, dist_px);
     const float bleed = ink.a > 1e-3f ? PrintBleedThrough(ink) : 1.0f;
     return PaperBackColor(ctx, grain, crease_mul, rim, shade, bleed,
@@ -2514,19 +3090,40 @@ RgbaColor EvalPaperLeaf(const FoldShadeContext& ctx, float x, float y,
   }
 
   RgbaColor ink = subject(ux, uy, dist_px);
-  if (ink.a > 1e-4f) {
-    const float ink_mul =
-        Lerp(1.0f, grain * crease_mul, Clamp01(ctx.media_overlay)) * shade;
-    // Torn edges clip the print only where they cut past the margin, so soft
-    // matte edges survive while the collar is narrow or off.
-    const float clip =
-        Smoothstep(1.2f, -1.2f, edge_sdf - ctx.subject_margin_px);
-    ink = {ink.r * ink_mul * clip, ink.g * ink_mul * clip,
-           ink.b * ink_mul * clip, ink.a * clip};
+  const bool has_ink = ink.a > 1e-4f;
+  const float clip =
+      has_ink ? Smoothstep(1.2f, -1.2f, edge_sdf - ctx.subject_margin_px)
+              : 0.0f;
+  const float ink_a_clipped = ink.a * clip;
+  const bool border_active = ctx.enable_border && ctx.border_px > 0.05f;
+  const bool need_paper = border_active && ink_a_clipped < 1.0f;
+  const bool need_overlay = has_ink && ctx.media_overlay_clamped > 0.0f;
+
+  float grain = 1.0f;
+  float crease_mul = 1.0f;
+  if (need_overlay || need_paper) {
+    grain = FoldPaperGrain(ctx, cache, nu_x, nu_y);
+    crease_mul = FoldPaperCreaseMul(ctx, cache, nu_x, nu_y) *
+                 HingeCreaseMarks(ctx, cache, x, y, nu_x, nu_y);
   }
-  if (!ctx.enable_border || ctx.border_px <= 0.05f) {
+
+  if (has_ink) {
+    const float ink_mul = (need_overlay ? Lerp(1.0f, grain * crease_mul,
+                                               ctx.media_overlay_clamped)
+                                        : 1.0f) *
+                          shade;
+    ink = {ink.r * ink_mul * clip, ink.g * ink_mul * clip,
+           ink.b * ink_mul * clip, ink_a_clipped};
+  }
+  if (!border_active) {
     return ink;
   }
+  if (!need_paper) {
+    // ink.a >= 1: CompositeOver(ink, paper) discards paper (inv_a == 0) and
+    // clamps alpha to 1.
+    return {ink.r, ink.g, ink.b, Clamp01(ink.a)};
+  }
+  const float rim = 1.0f + 0.08f * Smoothstep(3.0f, 0.0f, std::abs(edge_sdf));
   const float front = Clamp(grain * crease_mul * rim * shade, 0.2f, 1.15f);
   const RgbaColor paper = {Clamp01(ctx.paper_r * front) * sheet_alpha,
                            Clamp01(ctx.paper_g * front) * sheet_alpha,
@@ -2539,7 +3136,8 @@ RgbaColor EvalPaperLeaf(const FoldShadeContext& ctx, float x, float y,
 // view-parity aware layer order, flap lighting, and flap cast shadows.
 //
 // k = hinge to undo next (start at layout.count - 1); (x, y) = packet-local
-// px; back_side = looking at the paper back; `shade` = lighting so far.
+// px; back_side = looking at the paper back; `shade` = lighting so far;
+// `cache` is the per-scanline PaperNoiseCache.
 //   - Open hinges (cos phi >= 0): flap pixels map back to flat; flap light
 //     and crease ambient occlusion multiply `shade`.
 //   - Folded-over hinges (cos phi < 0): two layers, the flap and the sheet.
@@ -2547,12 +3145,13 @@ RgbaColor EvalPaperLeaf(const FoldShadeContext& ctx, float x, float y,
 //     with premultiplied Over and scaled by the 2.5 px coverage ramp `cov`.
 // If the top layer and `cov` are both >= 0.999, the bottom recursion is
 // skipped: the bottom could add < 0.1%, so this is an approximation, not a
-// bit-identical shortcut. stack_bounds prunes regions without paper, which
-// keeps the worst case of 2^k calls rare. Returns premultiplied color.
-// Called per pixel from parallel_for workers.
+// bit-identical shortcut. stack_bounds and folded_flap_bounds prune regions
+// without paper, which keeps the worst case of 2^k calls rare. Returns
+// premultiplied color. Called per pixel from parallel_for workers.
 template <typename SubjectFn>
-RgbaColor EvalFoldStack(const FoldShadeContext& ctx, int k, float x, float y,
-                        bool back_side, float shade, const SubjectFn& subject) {
+RgbaColor EvalFoldStack(const FoldShadeContext& ctx, PaperNoiseCache* cache,
+                        int k, float x, float y, bool back_side, float shade,
+                        const SubjectFn& subject) {
   const float ao_band = 2.0f * ctx.crease_band_px;
   for (; k >= 0; --k) {
     if (!ctx.stack_bounds[k + 1].Contains(x, y)) {
@@ -2562,7 +3161,9 @@ RgbaColor EvalFoldStack(const FoldShadeContext& ctx, int k, float x, float y,
     if (h.phi <= 1e-3f) {
       continue;
     }
-    const float d = (x - h.px) * h.nx + (y - h.py) * h.ny;
+    const float dx = x - h.px;
+    const float dy = y - h.py;
+    const float d = dx * h.nx + dy * h.ny;
     const bool toward_viewer = h.valley != back_side;
 
     if (h.cos_phi >= 0.0f) {
@@ -2570,9 +3171,9 @@ RgbaColor EvalFoldStack(const FoldShadeContext& ctx, int k, float x, float y,
       if (d <= 0.0f) {
         shade *= 1.0f - 0.14f * h.sin_phi * Smoothstep(-ao_band, 0.0f, d);
       } else {
-        const float t = (x - h.px) * h.tx + (y - h.py) * h.ty;
-        UnfoldFlapPoint(*ctx.layout, h, d, t, false, toward_viewer, &x, &y);
-        const float s = d / std::max(0.03f, h.cos_phi);
+        const float t = dx * h.tx + dy * h.ty;
+        const float s =
+            UnfoldFlapPoint(*ctx.layout, h, d, t, false, toward_viewer, &x, &y);
         shade *= ctx.flap_light[k][toward_viewer ? 1 : 0] *
                  (1.0f - 0.15f * h.sin_phi * Smoothstep(ao_band, 0.0f, s));
       }
@@ -2583,60 +3184,100 @@ RgbaColor EvalFoldStack(const FoldShadeContext& ctx, int k, float x, float y,
     if (d >= 1.25f) {
       return {};
     }
-    const float t = (x - h.px) * h.tx + (y - h.py) * h.ty;
     const float cov = Smoothstep(1.25f, -1.25f, d);
-    float xf = 0.0f;
-    float yf = 0.0f;
-    UnfoldFlapPoint(*ctx.layout, h, d, t, true, toward_viewer, &xf, &yf);
-    const float flap_shade = shade * ctx.flap_light[k][toward_viewer ? 1 : 0];
+    const bool in_flap = ctx.folded_flap_bounds[k].Contains(x, y);
 
     if (!toward_viewer) {
       // Mountain flap (or valley seen from behind): it hides under the sheet.
+      // When the flap does not cover this pixel and cov == 1, this hinge is a
+      // no-op and we advance the loop directly without recursing.
+      if (!in_flap && cov >= 1.0f) {
+        continue;
+      }
       const RgbaColor top =
-          EvalFoldStack(ctx, k - 1, x, y, back_side, shade, subject);
+          EvalFoldStack(ctx, cache, k - 1, x, y, back_side, shade, subject);
       if (top.a >= 0.999f && cov >= 0.999f) {
         return top;
       }
-      const RgbaColor bottom = EvalFoldStack(ctx, k - 1, xf, yf, !back_side,
-                                             flap_shade * 0.85f, subject);
+      RgbaColor bottom;
+      if (in_flap) {
+        const float t = dx * h.tx + dy * h.ty;
+        float xf = 0.0f;
+        float yf = 0.0f;
+        UnfoldFlapPoint(*ctx.layout, h, d, t, true, toward_viewer, &xf, &yf);
+        const float flap_shade =
+            shade * ctx.flap_light[k][toward_viewer ? 1 : 0];
+        bottom = EvalFoldStack(ctx, cache, k - 1, xf, yf, !back_side,
+                               flap_shade * 0.85f, subject);
+      }
       return ScalePremult(CompositeOver(top, bottom), cov);
     }
 
-    const RgbaColor top =
-        EvalFoldStack(ctx, k - 1, xf, yf, !back_side, flap_shade, subject);
-    if (top.a >= 0.999f && cov >= 0.999f) {
-      return top;
+    // Valley flap over stationary sheet: when neither the flap nor its crease
+    // contact / cast shadow can reach this pixel and cov == 1, advance the
+    // loop directly without making a recursive call.
+    if (!in_flap && cov >= 1.0f) {
+      if (ctx.flap_shadow_opacity <= 1e-4f) {
+        continue;
+      }
+      if (d <= -ao_band) {
+        const float off = ctx.flap_shadow_px * (0.25f + 0.75f * h.sin_phi);
+        const float sx = x - ctx.shadow_dir_x * off;
+        const float sy = y - ctx.shadow_dir_y * off;
+        if (!ctx.folded_cov_flap_bounds[k].Contains(sx, sy)) {
+          continue;
+        }
+      }
+    }
+
+    RgbaColor top;
+    if (in_flap) {
+      const float t = dx * h.tx + dy * h.ty;
+      float xf = 0.0f;
+      float yf = 0.0f;
+      UnfoldFlapPoint(*ctx.layout, h, d, t, true, toward_viewer, &xf, &yf);
+      const float flap_shade = shade * ctx.flap_light[k][toward_viewer ? 1 : 0];
+      top = EvalFoldStack(ctx, cache, k - 1, xf, yf, !back_side, flap_shade,
+                          subject);
+      if (top.a >= 0.999f && cov >= 0.999f) {
+        return top;
+      }
     }
     RgbaColor bottom =
-        EvalFoldStack(ctx, k - 1, x, y, back_side, shade, subject);
+        EvalFoldStack(ctx, cache, k - 1, x, y, back_side, shade, subject);
     if (bottom.a > 1e-4f && ctx.flap_shadow_opacity > 1e-4f) {
       // Shadow of the lifted flap, further away while it is still high.
       const float tuck = 0.24f * Smoothstep(-ao_band, 0.0f, d);
       const float off = ctx.flap_shadow_px * (0.25f + 0.75f * h.sin_phi);
       const float sx = x - ctx.shadow_dir_x * off;
       const float sy = y - ctx.shadow_dir_y * off;
-      const float ds = (sx - h.px) * h.nx + (sy - h.py) * h.ny;
       float cast = 0.0f;
-      if (ds < 1.25f) {
-        float sxf = 0.0f;
-        float syf = 0.0f;
-        UnfoldFlapPoint(*ctx.layout, h, ds,
-                        (sx - h.px) * h.tx + (sy - h.py) * h.ty, true,
-                        toward_viewer, &sxf, &syf);
-        cast = Smoothstep(1.25f, -1.25f, ds) *
-               EvalFoldCoverage(ctx, k - 1, sxf, syf, !back_side,
-                                ctx.flap_shadow_soft_px);
+      if (ctx.folded_cov_flap_bounds[k].Contains(sx, sy)) {
+        const float sdx = sx - h.px;
+        const float sdy = sy - h.py;
+        const float ds = sdx * h.nx + sdy * h.ny;
+        if (ds < 1.25f) {
+          float sxf = 0.0f;
+          float syf = 0.0f;
+          UnfoldFlapPoint(*ctx.layout, h, ds, sdx * h.tx + sdy * h.ty, true,
+                          toward_viewer, &sxf, &syf);
+          cast = Smoothstep(1.25f, -1.25f, ds) *
+                 EvalFoldCoverage(ctx, k - 1, sxf, syf, !back_side,
+                                  ctx.flap_shadow_soft_px);
+        }
       }
       // `tuck` darkens the crease contact; total darkening is capped at 70%.
-      const float dark = Clamp(
-          ctx.flap_shadow_opacity * std::max(tuck, 0.45f * cast), 0.0f, 0.7f);
-      bottom.r *= 1.0f - dark;
-      bottom.g *= 1.0f - dark;
-      bottom.b *= 1.0f - dark;
+      if (tuck > 0.0f || cast > 0.0f) {
+        const float dark = Clamp(
+            ctx.flap_shadow_opacity * std::max(tuck, 0.45f * cast), 0.0f, 0.7f);
+        bottom.r *= 1.0f - dark;
+        bottom.g *= 1.0f - dark;
+        bottom.b *= 1.0f - dark;
+      }
     }
     return ScalePremult(CompositeOver(top, bottom), cov);
   }
-  return EvalPaperLeaf(ctx, x, y, back_side, shade, subject);
+  return EvalPaperLeaf(ctx, cache, x, y, back_side, shade, subject);
 }
 
 // ---------------------------------------------------------------------------
@@ -2830,10 +3471,11 @@ FoldCovers BoundFoldedPacket(const SheetGeometry& sheet, float paper_pad_px,
                              float coverage_pad_px, float openness,
                              FoldShadeContext* ctx, FoldLayout* layout) {
   FoldCovers covers;
-  covers.paper =
-      FoldSheetBounds(sheet, *layout, paper_pad_px, &ctx->stack_bounds);
+  covers.paper = FoldSheetBounds(sheet, *layout, paper_pad_px,
+                                 &ctx->stack_bounds, &ctx->folded_flap_bounds);
   covers.coverage =
-      FoldSheetBounds(sheet, *layout, coverage_pad_px, &ctx->coverage_bounds);
+      FoldSheetBounds(sheet, *layout, coverage_pad_px, &ctx->coverage_bounds,
+                      &ctx->folded_cov_flap_bounds);
   CenterFoldedPacket(*ctx, openness, layout);
   return covers;
 }
@@ -2918,12 +3560,81 @@ void BuildCutoutFrameSetup(const CutoutParams& params,
   setup->sh_soft_px = std::max(1.0f, params.shadow_softness_norm * min_dim);
 }
 
+// Maps the canonical SDF matte bounding box padded by `radius_px` forward
+// through the master cutout transform (plus optional shift `shift_x`,
+// `shift_y`) to a conservative output-pixel box. Returns an unbounded box
+// whenever the padded region could touch an SDF grid border cell (because
+// CoarseSignedDistanceField::SamplePx clamps queries to border cells).
+BoundsBox CutoutOutputBoxForRadius(const CoarseSignedDistanceField& sdf,
+                                   const CutoutParams& params,
+                                   const CutoutAnimState& anim, float cw,
+                                   float ch, float origin_x, float origin_y,
+                                   float radius_px, float shift_x,
+                                   float shift_y) {
+  if (sdf.max_inside_gx < 0) {
+    // Empty matte: inverted box contains nothing.
+    return {1e30f, 1e30f, -1e30f, -1e30f};
+  }
+  const float step = static_cast<float>(std::max(1, sdf.step));
+  const float pad = radius_px + 2.0f * step;
+  // Require every border cell of the SDF grid to sit strictly outside `pad`
+  // from any inside cell so clamped off-grid SDF lookups stay > radius_px.
+  if (static_cast<float>(sdf.min_inside_gx) * step <= pad ||
+      static_cast<float>(sdf.width - 1 - sdf.max_inside_gx) * step <= pad ||
+      static_cast<float>(sdf.min_inside_gy) * step <= pad ||
+      static_cast<float>(sdf.height - 1 - sdf.max_inside_gy) * step <= pad) {
+    return {};  // Unbounded.
+  }
+  const float cx1 = sdf.origin_x +
+                    (static_cast<float>(sdf.min_inside_gx) + 0.5f) * step - pad;
+  const float cx2 = sdf.origin_x +
+                    (static_cast<float>(sdf.max_inside_gx) + 0.5f) * step + pad;
+  const float cy1 = sdf.origin_y +
+                    (static_cast<float>(sdf.min_inside_gy) + 0.5f) * step - pad;
+  const float cy2 = sdf.origin_y +
+                    (static_cast<float>(sdf.max_inside_gy) + 0.5f) * step + pad;
+
+  const float half_cw_org = origin_x + 0.5f * cw;
+  const float half_ch_org = origin_y + 0.5f * ch;
+  const float cx_out = origin_x + params.master_pos_x * cw + anim.jitter_dx_px;
+  const float cy_out = origin_y + params.master_pos_y * ch + anim.jitter_dy_px;
+  const float m_scale = std::max(0.01f, params.master_scale);
+
+  BoundsBox out{1e30f, 1e30f, -1e30f, -1e30f};
+  const float xs[2] = {cx1, cx2};
+  const float ys[2] = {cy1, cy2};
+  for (float ux : xs) {
+    for (float uy : ys) {
+      float rx = ux - half_cw_org;
+      float ry = uy - half_ch_org;
+      if (params.flip_h) {
+        rx = -rx;
+      }
+      if (params.flip_v) {
+        ry = -ry;
+      }
+      const float dx = (rx * anim.cos_m + ry * anim.sin_m) * m_scale;
+      const float dy = (-rx * anim.sin_m + ry * anim.cos_m) * m_scale;
+      const float ox = cx_out + dx + shift_x;
+      const float oy = cy_out + dy + shift_y;
+      out.x1 = std::min(out.x1, ox - 2.0f);
+      out.x2 = std::max(out.x2, ox + 2.0f);
+      out.y1 = std::min(out.y1, oy - 2.0f);
+      out.y2 = std::max(out.y2, oy + 2.0f);
+    }
+  }
+  return out;
+}
+
 // Per-pixel renderer of RenderCutoutFrame. Per output pixel: output px ->
-// canonical px
-// (MapOutputToPaperCanonical) -> torn-edge alpha from the SDF plus tear
-// noise -> subject with Edge Choke -> grain and crease overlay -> paper
+// canonical px (inverse master transform) -> torn-edge alpha from the SDF plus
+// tear noise -> subject with Edge Choke -> grain and crease overlay -> paper
 // collar under the subject -> drop shadow under everything. Every pixel is
 // independent; rows run on parallel_for workers. Output is premultiplied.
+//
+// Uses scanline-coherent PaperNoiseCache (bit-identical to uncached noise) and
+// conservative output bounding boxes derived from the SDF matte so empty
+// background rows and margins clear directly via memset.
 void RenderCutoutFlat(const CutoutParams& params, const ImageView& src_view,
                       const SubjectTransform& subj_xf,
                       const CutoutAnimState& anim,
@@ -2939,8 +3650,6 @@ void RenderCutoutFlat(const CutoutParams& params, const ImageView& src_view,
   const CoarseSignedDistanceField& sdf = setup.sdf;
   const float border_px = setup.border_px;
   const float tear_amp_px = setup.tear_amp_px;
-  const std::uint32_t seed = setup.seed;
-  const std::uint32_t boil_seed = setup.boil_seed;
   const float sh_dx_px = setup.sh_dx_px;
   const float sh_dy_px = setup.sh_dy_px;
   const float sh_soft_px = setup.sh_soft_px;
@@ -2950,15 +3659,173 @@ void RenderCutoutFlat(const CutoutParams& params, const ImageView& src_view,
   const PixelDepth out_depth = output.depth;
   const float inv_min_dim = 1.0f / setup.min_dim;
 
+  // Empty matte with an active SDF produces 0 alpha and 0 shadow everywhere.
+  if (need_sdf && sdf.max_inside_gx < 0) {
+    ClearSpan(output, span, parallel_for);
+    return;
+  }
+
+  // Hoist frame-constant flags, scales, and noise parameters.
+  const bool has_shadow = params.shadow_opacity > 1e-4f;
+  const bool has_grain = params.grain_strength > 1e-3f;
+  const bool has_crease = params.crease_strength > 1e-3f;
+  const float grain_str = Clamp01(params.grain_strength);
+  const float crease_k = 0.34f * Clamp01(params.crease_strength);
+  const float overlay_str = Clamp01(params.media_texture_overlay);
+  const bool has_overlay_param = params.media_texture_overlay > 1e-4f;
+  const bool has_choke = std::abs(params.edge_choke_px) > 0.01f;
+  const float base_edge_offset =
+      border_px +
+      (params.enable_border ? 0.0f : std::max(0.0f, params.edge_choke_px));
+  const bool has_tear = params.enable_border && tear_amp_px > 0.01f;
+  const float tear_band = tear_amp_px + 3.1f;
+  const PaperNoiseParams noise_params = BuildPaperNoiseParams(
+      params.tear_frequency, params.tear_detail, setup.boil_seed,
+      params.grain_scale, params.crease_scale, setup.seed);
+
+  // Frame-constant terms of MapOutputToPaperCanonical (exact same operations).
+  const float cx_out = origin_x + params.master_pos_x * cw + anim.jitter_dx_px;
+  const float cy_out = origin_y + params.master_pos_y * ch + anim.jitter_dy_px;
+  const float half_cw_org = origin_x + 0.5f * cw;
+  const float half_ch_org = origin_y + 0.5f * ch;
+  const bool flip_h = params.flip_h;
+  const bool flip_v = params.flip_v;
+
+  // Conservative output bounding boxes when the SDF bounds the cutout/shadow.
+  BoundsBox cutout_box;
+  BoundsBox shadow_box;
+  if (need_sdf) {
+    const float cutout_r =
+        base_edge_offset + (has_tear ? tear_amp_px : 0.0f) + 1.5f;
+    cutout_box = CutoutOutputBoxForRadius(sdf, params, anim, cw, ch, origin_x,
+                                          origin_y, cutout_r, 0.0f, 0.0f);
+    if (has_shadow) {
+      const float shadow_r = border_px + sh_soft_px + 1.5f;
+      shadow_box =
+          CutoutOutputBoxForRadius(sdf, params, anim, cw, ch, origin_x,
+                                   origin_y, shadow_r, sh_dx_px, sh_dy_px);
+    } else {
+      shadow_box = {1e30f, 1e30f, -1e30f, -1e30f};
+    }
+  } else if (!has_shadow) {
+    shadow_box = {1e30f, 1e30f, -1e30f, -1e30f};
+  }
+
   RunScanlines(span.y_begin, span.y_end, parallel_for, [&](int y) {
     const float py_out = static_cast<float>(y) + 0.5f;
-    std::uint8_t* out_px = PixelMutPtr(output, x_begin, y);
-    for (int x = x_begin; x < x_end; ++x, out_px += out_pixel_bytes) {
+    const bool row_cutout = py_out >= cutout_box.y1 && py_out <= cutout_box.y2;
+    const bool row_shadow =
+        has_shadow && py_out >= shadow_box.y1 && py_out <= shadow_box.y2;
+    std::uint8_t* row_out = PixelMutPtr(output, x_begin, y);
+    if (!row_cutout && !row_shadow) {
+      std::memset(row_out, 0,
+                  static_cast<std::size_t>(x_end - x_begin) *
+                      static_cast<std::size_t>(out_pixel_bytes));
+      return;
+    }
+
+    // Clip column span to the union of cutout_box and shadow_box; zero-fill
+    // empty left and right margins directly. Clamp in float before casting to
+    // int so unbounded +-1e30 boxes never overflow int.
+    auto clip_box_x1 = [&](const BoundsBox& b) {
+      if (b.x1 <= static_cast<float>(x_begin)) {
+        return x_begin;
+      }
+      if (b.x1 >= static_cast<float>(x_end)) {
+        return x_end;
+      }
+      return static_cast<int>(std::floor(b.x1));
+    };
+    auto clip_box_x2 = [&](const BoundsBox& b) {
+      if (b.x2 >= static_cast<float>(x_end)) {
+        return x_end;
+      }
+      if (b.x2 <= static_cast<float>(x_begin)) {
+        return x_begin;
+      }
+      return std::min(x_end, static_cast<int>(std::ceil(b.x2)) + 1);
+    };
+    int ax1 = x_end;
+    int ax2 = x_begin;
+    if (row_cutout) {
+      ax1 = std::min(ax1, clip_box_x1(cutout_box));
+      ax2 = std::max(ax2, clip_box_x2(cutout_box));
+    }
+    if (row_shadow) {
+      ax1 = std::min(ax1, clip_box_x1(shadow_box));
+      ax2 = std::max(ax2, clip_box_x2(shadow_box));
+    }
+    if (ax1 >= ax2) {
+      std::memset(row_out, 0,
+                  static_cast<std::size_t>(x_end - x_begin) *
+                      static_cast<std::size_t>(out_pixel_bytes));
+      return;
+    }
+    if (ax1 > x_begin) {
+      std::memset(row_out, 0,
+                  static_cast<std::size_t>(ax1 - x_begin) *
+                      static_cast<std::size_t>(out_pixel_bytes));
+    }
+    if (ax2 < x_end) {
+      std::memset(row_out + static_cast<std::ptrdiff_t>(ax2 - x_begin) *
+                                out_pixel_bytes,
+                  0,
+                  static_cast<std::size_t>(x_end - ax2) *
+                      static_cast<std::size_t>(out_pixel_bytes));
+    }
+
+    // Hoist row-constant y terms of the inverse master transform.
+    const float dy = py_out - cy_out;
+    const float dy_sin = dy * anim.sin_m;
+    const float dy_cos = dy * anim.cos_m;
+    const float s_dy = (py_out - sh_dy_px) - cy_out;
+    const float s_dy_sin = s_dy * anim.sin_m;
+    const float s_dy_cos = s_dy * anim.cos_m;
+
+    PaperNoiseCache noise_cache;
+    std::uint8_t* out_px =
+        row_out + static_cast<std::ptrdiff_t>(ax1 - x_begin) * out_pixel_bytes;
+    for (int x = ax1; x < ax2; ++x, out_px += out_pixel_bytes) {
       const float px_out = static_cast<float>(x) + 0.5f;
-      float ux = 0.0f;
-      float uy = 0.0f;
-      MapOutputToPaperCanonical(params, anim, cw, ch, origin_x, origin_y,
-                                px_out, py_out, &ux, &uy);
+
+      // Soft 3D drop shadow behind the paper cutout. Only needed where the
+      // cutout is not fully opaque.
+      auto shadow_at_pixel = [&]() -> RgbaColor {
+        float shadow_alpha = 0.0f;
+        if (row_shadow && px_out >= shadow_box.x1 && px_out <= shadow_box.x2) {
+          const float s_dx = (px_out - sh_dx_px) - cx_out;
+          float srx = (s_dx * anim.cos_m - s_dy_sin) * anim.inv_m_scale;
+          float sry = (s_dx * anim.sin_m + s_dy_cos) * anim.inv_m_scale;
+          if (flip_h) {
+            srx = -srx;
+          }
+          if (flip_v) {
+            sry = -sry;
+          }
+          const float s_dist_px =
+              sdf.SamplePx(half_cw_org + srx, half_ch_org + sry) - border_px;
+          shadow_alpha =
+              params.shadow_opacity * Smoothstep(sh_soft_px, -2.0f, s_dist_px);
+        }
+        return {0.0f, 0.0f, 0.0f, shadow_alpha};
+      };
+
+      if (!row_cutout || px_out < cutout_box.x1 || px_out > cutout_box.x2) {
+        WritePixelPtr(out_px, out_depth, shadow_at_pixel());
+        continue;
+      }
+
+      const float dx = px_out - cx_out;
+      float rx = (dx * anim.cos_m - dy_sin) * anim.inv_m_scale;
+      float ry = (dx * anim.sin_m + dy_cos) * anim.inv_m_scale;
+      if (flip_h) {
+        rx = -rx;
+      }
+      if (flip_v) {
+        ry = -ry;
+      }
+      const float ux = half_cw_org + rx;
+      const float uy = half_ch_org + ry;
 
       const float nu_x = (ux - origin_x) * inv_min_dim;
       const float nu_y = (uy - origin_y) * inv_min_dim;
@@ -2969,36 +3836,14 @@ void RenderCutoutFlat(const CutoutParams& params, const ImageView& src_view,
       float sheet_alpha = 1.0f;
       if (need_sdf) {
         dist_px = sdf.SamplePx(ux, uy);
-        const float base_edge_dist =
-            dist_px - border_px -
-            (params.enable_border ? 0.0f
-                                  : std::max(0.0f, params.edge_choke_px));
+        const float base_edge_dist = dist_px - base_edge_offset;
         const float tear_n =
-            (params.enable_border && tear_amp_px > 0.01f &&
-             std::abs(base_edge_dist) <= tear_amp_px + 3.1f)
-                ? TearEdgeNoise(nu_x, nu_y, params.tear_frequency,
-                                params.tear_detail, boil_seed)
+            (has_tear && std::abs(base_edge_dist) <= tear_band)
+                ? EvalTearNoiseCached(noise_params, &noise_cache, nu_x, nu_y)
                 : 0.0f;
         edge_sdf = base_edge_dist - tear_amp_px * tear_n;
         sheet_alpha = Smoothstep(1.2f, -1.2f, edge_sdf);
       }
-
-      // Soft 3D drop shadow behind the paper cutout. Only needed where the
-      // cutout is not fully opaque.
-      auto shadow_at_pixel = [&]() -> RgbaColor {
-        float shadow_alpha = 0.0f;
-        if (params.shadow_opacity > 1e-4f) {
-          float sux = 0.0f;
-          float suy = 0.0f;
-          MapOutputToPaperCanonical(params, anim, cw, ch, origin_x, origin_y,
-                                    px_out - sh_dx_px, py_out - sh_dy_px, &sux,
-                                    &suy);
-          const float s_dist_px = sdf.SamplePx(sux, suy) - border_px;
-          shadow_alpha =
-              params.shadow_opacity * Smoothstep(sh_soft_px, -2.0f, s_dist_px);
-        }
-        return {0.0f, 0.0f, 0.0f, shadow_alpha};
-      };
 
       if (sheet_alpha <= 1e-4f) {
         WritePixelPtr(out_px, out_depth, shadow_at_pixel());
@@ -3008,7 +3853,7 @@ void RenderCutoutFlat(const CutoutParams& params, const ImageView& src_view,
       // Evaluate full-res subject before cardstock grain/crease shading.
       RgbaColor subject =
           EvaluateSubjectAtCanonicalPx(params, subj_xf, src_view, ux, uy);
-      if (std::abs(params.edge_choke_px) > 0.01f && subject.a > 1e-4f) {
+      if (has_choke && subject.a > 1e-4f) {
         const float choke_mask = Smoothstep(
             params.edge_choke_px + 1.0f, params.edge_choke_px - 1.0f, dist_px);
         const float new_a = Clamp01(subject.a * choke_mask);
@@ -3017,30 +3862,28 @@ void RenderCutoutFlat(const CutoutParams& params, const ImageView& src_view,
                    subject.b * scale_a, new_a};
       }
 
-      const bool need_overlay =
-          params.media_texture_overlay > 1e-4f && subject.a > 1e-4f;
+      const bool need_overlay = has_overlay_param && subject.a > 1e-4f;
       const bool need_paper_bg = params.enable_border && subject.a < 1.0f;
 
       float grain = 1.0f;
       float crease_mul = 1.0f;
       if (need_overlay || need_paper_bg) {
-        if (params.grain_strength > 1e-3f) {
+        if (has_grain) {
           grain =
-              Lerp(1.0f, PaperFiberGrain(nu_x, nu_y, params.grain_scale, seed),
-                   Clamp01(params.grain_strength));
+              Lerp(1.0f,
+                   EvalFiberGrainCached(noise_params, &noise_cache, nu_x, nu_y),
+                   grain_str);
         }
-        if (params.crease_strength > 1e-3f) {
+        if (has_crease) {
           const float crease_val =
-              PaperCreaseField(nu_x, nu_y, params.crease_scale, seed + 89u);
-          crease_mul =
-              1.0f - 0.34f * Clamp01(params.crease_strength) * crease_val;
+              EvalCreaseFieldCached(noise_params, &noise_cache, nu_x, nu_y);
+          crease_mul = 1.0f - crease_k * crease_val;
         }
       }
 
       // Apply printed cardstock crease texture subtly onto the subject ink.
       if (need_overlay) {
-        const float ink_mul = Lerp(1.0f, grain * crease_mul,
-                                   Clamp01(params.media_texture_overlay));
+        const float ink_mul = Lerp(1.0f, grain * crease_mul, overlay_str);
         subject.r *= ink_mul;
         subject.g *= ink_mul;
         subject.b *= ink_mul;
@@ -3079,8 +3922,9 @@ void RenderCutoutFlat(const CutoutParams& params, const ImageView& src_view,
 // ---------------------------------------------------------------------------
 
 // Writes `weight` x `clip` over the span, streaming each output row through
-// one pointer, or transparency when `clip` is null, invalid, or weighted
-// out. Used at the endpoints and whenever no folding sheet is visible.
+// one pointer (or memcpy when format and alpha match at weight == 1), or
+// transparency when `clip` is null, invalid, or weighted out. Used at the
+// endpoints and whenever no folding sheet is visible.
 void FillWithClip(const ImageView* clip, float weight, const ImageView& output,
                   const PixelRect& canvas_bounds, const OutputSpan& span,
                   const ParallelRowsFn& parallel_for) {
@@ -3090,10 +3934,45 @@ void FillWithClip(const ImageView* clip, float weight, const ImageView& output,
     ClearSpan(output, span, parallel_for);
     return;
   }
+  const PixelRect rod = EffectiveRod(*clip);
+  const bool direct_x =
+      rod.x1 == canvas_bounds.x1 && rod.x2 == canvas_bounds.x2 &&
+      rod.y1 == canvas_bounds.y1 && rod.y2 == canvas_bounds.y2 &&
+      clip->bounds.x1 <= span.x_begin && clip->bounds.x2 >= span.x_end;
   const std::ptrdiff_t out_pixel_bytes = PixelSizeBytes(output);
+  const std::ptrdiff_t in_pixel_bytes = PixelSizeBytes(*clip);
   const PixelDepth out_depth = output.depth;
+  const PixelDepth in_depth = clip->depth;
+  const AlphaMode in_alpha = clip->alpha_mode;
+  const bool can_memcpy = direct_x && weight == 1.0f && in_depth == out_depth &&
+                          in_alpha == AlphaMode::kPremultiplied;
+  const std::size_t row_copy_bytes =
+      static_cast<std::size_t>(span.x_end - span.x_begin) *
+      static_cast<std::size_t>(out_pixel_bytes);
   RunScanlines(span.y_begin, span.y_end, parallel_for, [&](int y) {
     std::uint8_t* out_px = PixelMutPtr(output, span.x_begin, y);
+    if (direct_x && y >= clip->bounds.y1 && y < clip->bounds.y2) {
+      const std::uint8_t* in_px = PixelConstPtr(*clip, span.x_begin, y);
+      if (can_memcpy) {
+        std::memcpy(out_px, in_px, row_copy_bytes);
+        return;
+      }
+      if (weight == 1.0f) {
+        for (int x = span.x_begin; x < span.x_end;
+             ++x, out_px += out_pixel_bytes, in_px += in_pixel_bytes) {
+          WritePixelPtr(out_px, out_depth,
+                        ReadPixelPtr(in_px, in_depth, in_alpha));
+        }
+      } else {
+        for (int x = span.x_begin; x < span.x_end;
+             ++x, out_px += out_pixel_bytes, in_px += in_pixel_bytes) {
+          WritePixelPtr(
+              out_px, out_depth,
+              ScalePremult(ReadPixelPtr(in_px, in_depth, in_alpha), weight));
+        }
+      }
+      return;
+    }
     for (int x = span.x_begin; x < span.x_end; ++x, out_px += out_pixel_bytes) {
       WritePixelPtr(
           out_px, out_depth,
@@ -3270,6 +4149,20 @@ FoldShadeContext BuildTransitionFoldContext(
   // narrower than that margin.
   ctx.subject_margin_px =
       std::max(0.0f, 2.0f + active_sheet.sdf_step - ctx.border_px);
+  ctx.noise_params =
+      BuildPaperNoiseParams(ctx.tear_frequency, ctx.tear_detail, ctx.tear_seed,
+                            ctx.grain_scale, ctx.crease_scale, ctx.seed);
+  ctx.has_grain = ctx.grain_strength > 1e-3f;
+  ctx.has_crease = ctx.crease_strength > 1e-3f;
+  ctx.has_hinge_crease =
+      ctx.hinge_crease > 1e-3f && ctx.crease_strength > 1e-3f;
+  ctx.grain_str = Clamp01(ctx.grain_strength);
+  ctx.crease_k = 0.34f * Clamp01(ctx.crease_strength);
+  ctx.hinge_k = ctx.crease_strength * ctx.hinge_crease;
+  ctx.media_overlay_clamped = Clamp01(ctx.media_overlay);
+  ctx.crease_band_hi = ctx.crease_band_px * 2.2f;
+  ctx.crease_band_hi_wobble = ctx.crease_band_hi + 1.6f;
+  ctx.crease_band_ridge = ctx.crease_band_px * 0.9f;
   return ctx;
 }
 
@@ -3389,15 +4282,23 @@ struct UnderlayWriter {
   // `out_px` (the pixel at x_begin). Bit-identical to calling At per pixel.
   void WriteRow(int y, int x_begin, int x_end, std::uint8_t* out_px,
                 std::ptrdiff_t out_pixel_bytes, PixelDepth out_depth) const {
+    if (x_begin >= x_end) {
+      return;
+    }
+    const std::size_t row_bytes = static_cast<std::size_t>(x_end - x_begin) *
+                                  static_cast<std::size_t>(out_pixel_bytes);
     if (!has_under) {
-      for (int x = x_begin; x < x_end; ++x, out_px += out_pixel_bytes) {
-        WritePixelPtr(out_px, out_depth, {});
-      }
+      std::memset(out_px, 0, row_bytes);
     } else if (direct_x && y >= under->bounds.y1 && y < under->bounds.y2) {
       const std::uint8_t* under_px = PixelConstPtr(*under, x_begin, y);
       const PixelDepth under_depth = under->depth;
       const AlphaMode under_alpha = under->alpha_mode;
       if (weight == 1.0f) {
+        if (under_depth == out_depth &&
+            under_alpha == AlphaMode::kPremultiplied) {
+          std::memcpy(out_px, under_px, row_bytes);
+          return;
+        }
         for (int x = x_begin; x < x_end;
              ++x, out_px += out_pixel_bytes, under_px += under_pixel_bytes) {
           WritePixelPtr(out_px, out_depth,
@@ -3448,26 +4349,75 @@ UnderlayWriter MakeUnderlayWriter(const ImageView* under, float weight,
 
 // Print sampler for EvalFoldStack on the transition sheet: the active clip
 // at canonical px (ux, uy), with clean (shadow-free) alpha on pre-cutout
-// sheets. The SDF distance argument is unused.
+// sheets. Precomputes RoD mapping and the typed bilinear sampler once per
+// frame so EvalPaperLeaf skips per-pixel view validation and depth switches.
 struct ActiveClipSampler {
   const ImageView* clip = nullptr;
   const ActiveSheet* sheet = nullptr;
   const PixelRect* canvas_bounds = nullptr;
+  bool valid = false;
+  bool same_rod = false;
+  float rod_x1 = 0.0f;
+  float rod_y1 = 0.0f;
+  float rod_w = 1.0f;
+  float rod_h = 1.0f;
+  float canvas_x1 = 0.0f;
+  float canvas_y1 = 0.0f;
+  float cw = 1.0f;
+  float ch = 1.0f;
+  BilinearSampleFn sample_fn = nullptr;
 
-  RgbaColor operator()(float ux, float uy, float /*dist_px*/) const {
-    return sheet->use_clean
-               ? SampleCleanClipCanonicalPx(*clip, sheet->clean_alpha,
-                                            *canvas_bounds, ux, uy)
-               : SampleClipCanonicalPx(*clip, *canvas_bounds, ux, uy);
+  inline RgbaColor operator()(float ux, float uy, float /*dist_px*/) const {
+    if (!valid) {
+      return {};
+    }
+    float sx = ux;
+    float sy = uy;
+    if (!same_rod) {
+      sx = rod_x1 + (ux - canvas_x1) / cw * rod_w;
+      sy = rod_y1 + (uy - canvas_y1) / ch * rod_h;
+    }
+    if (sheet->use_clean) {
+      return SampleBilinearCleanAlpha(*clip, sheet->clean_alpha, sx, sy);
+    }
+    return sample_fn(*clip, sx, sy);
   }
 };
 
+// Builds an ActiveClipSampler with precomputed RoD mapping and typed sampler.
+ActiveClipSampler MakeActiveClipSampler(const ImageView* clip,
+                                        const ActiveSheet* sheet,
+                                        const PixelRect* canvas_bounds) {
+  ActiveClipSampler s;
+  s.clip = clip;
+  s.sheet = sheet;
+  s.canvas_bounds = canvas_bounds;
+  s.valid = clip != nullptr && IsValidRgbaView(*clip);
+  if (s.valid) {
+    const PixelRect rod = EffectiveRod(*clip);
+    s.same_rod = rod.x1 == canvas_bounds->x1 && rod.x2 == canvas_bounds->x2 &&
+                 rod.y1 == canvas_bounds->y1 && rod.y2 == canvas_bounds->y2;
+    s.rod_x1 = static_cast<float>(rod.x1);
+    s.rod_y1 = static_cast<float>(rod.y1);
+    s.rod_w = static_cast<float>(rod.x2 - rod.x1);
+    s.rod_h = static_cast<float>(rod.y2 - rod.y1);
+    s.canvas_x1 = static_cast<float>(canvas_bounds->x1);
+    s.canvas_y1 = static_cast<float>(canvas_bounds->y1);
+    s.cw =
+        static_cast<float>(std::max(1, canvas_bounds->x2 - canvas_bounds->x1));
+    s.ch =
+        static_cast<float>(std::max(1, canvas_bounds->y2 - canvas_bounds->y1));
+    s.sample_fn = SelectBilinearSampler(clip->depth, clip->alpha_mode);
+  }
+  return s;
+}
+
 // Row loop of the transition; rows run on parallel_for workers. Only pixels
-// near the packet (or its drop shadow) need the fold stack; rows that miss
-// the paper box, the shadow box, and the resting-shadow box (see
-// ComputeTransitionShadow) are just the underlay. Other pixels composite
-// the fold stack over the drop shadow (blended toward the clip's baked
-// shadow near rest) over the underlay. Output is premultiplied.
+// near the packet (or its drop shadow) need the fold stack; rows and left/right
+// margins that miss the paper box, the shadow box, and the resting-shadow box
+// (see ComputeTransitionShadow) are written via UnderlayWriter::WriteRow. Other
+// pixels composite the fold stack over the drop shadow (blended toward the
+// clip's baked shadow near rest) over the underlay. Output is premultiplied.
 void RenderTransitionRows(
     const FoldShadeContext& ctx, const FoldLayout& layout,
     const PacketMapper& packet, const FoldCovers& covers,
@@ -3475,7 +4425,8 @@ void RenderTransitionRows(
     const ActiveSheet& active_sheet, const UnderlayWriter& underlay,
     const ImageView& output, const PixelRect& canvas_bounds,
     const OutputSpan& span, const ParallelRowsFn& parallel_for) {
-  const ActiveClipSampler sample_active{&active, &active_sheet, &canvas_bounds};
+  const ActiveClipSampler sample_active =
+      MakeActiveClipSampler(&active, &active_sheet, &canvas_bounds);
   const auto to_canvas = [&](float lx, float ly, float* cx, float* cy) {
     packet.ToCanvas(lx, ly, cx, cy);
   };
@@ -3500,28 +4451,92 @@ void RenderTransitionRows(
   const std::ptrdiff_t out_pixel_bytes = PixelSizeBytes(output);
   const PixelDepth out_depth = output.depth;
 
+  auto clip_box_x1 = [&](const BoundsBox& b) {
+    if (b.x1 <= static_cast<float>(x_begin)) {
+      return x_begin;
+    }
+    if (b.x1 >= static_cast<float>(x_end)) {
+      return x_end;
+    }
+    return static_cast<int>(std::floor(b.x1));
+  };
+  auto clip_box_x2 = [&](const BoundsBox& b) {
+    if (b.x2 >= static_cast<float>(x_end)) {
+      return x_end;
+    }
+    if (b.x2 <= static_cast<float>(x_begin)) {
+      return x_begin;
+    }
+    return std::min(x_end, static_cast<int>(std::ceil(b.x2)) + 1);
+  };
+
   RunScanlines(span.y_begin, span.y_end, parallel_for, [&](int y) {
     const float py_out = static_cast<float>(y) + 0.5f;
     const bool row_paper = py_out >= paper_box.y1 && py_out <= paper_box.y2;
     const bool row_shadow = sh_opacity > 1e-4f && py_out >= shadow_box.y1 &&
                             py_out <= shadow_box.y2;
-    std::uint8_t* out_px = PixelMutPtr(output, x_begin, y);
+    std::uint8_t* row_out = PixelMutPtr(output, x_begin, y);
     const bool row_rest = rest_blend_on && y >= rest_box.y1 && y < rest_box.y2;
     // Rows that miss the paper and shadow boxes (and the clip's resting
     // shadow, see rest_box) are just the underlay.
     if (!row_paper && !row_shadow && !row_rest) {
-      underlay.WriteRow(y, x_begin, x_end, out_px, out_pixel_bytes, out_depth);
+      underlay.WriteRow(y, x_begin, x_end, row_out, out_pixel_bytes, out_depth);
       return;
     }
-    for (int x = x_begin; x < x_end; ++x, out_px += out_pixel_bytes) {
+
+    int ax1 = x_end;
+    int ax2 = x_begin;
+    if (row_paper) {
+      ax1 = std::min(ax1, clip_box_x1(paper_box));
+      ax2 = std::max(ax2, clip_box_x2(paper_box));
+    }
+    if (row_shadow) {
+      ax1 = std::min(ax1, clip_box_x1(shadow_box));
+      ax2 = std::max(ax2, clip_box_x2(shadow_box));
+    }
+    if (row_rest) {
+      ax1 = std::min(ax1, std::max(x_begin, rest_box.x1));
+      ax2 = std::max(ax2, std::min(x_end, rest_box.x2));
+    }
+    if (ax1 >= ax2) {
+      underlay.WriteRow(y, x_begin, x_end, row_out, out_pixel_bytes, out_depth);
+      return;
+    }
+    if (ax1 > x_begin) {
+      underlay.WriteRow(y, x_begin, ax1, row_out, out_pixel_bytes, out_depth);
+    }
+    if (ax2 < x_end) {
+      underlay.WriteRow(y, ax2, x_end,
+                        row_out + static_cast<std::ptrdiff_t>(ax2 - x_begin) *
+                                      out_pixel_bytes,
+                        out_pixel_bytes, out_depth);
+    }
+
+    const bool direct_under = underlay.has_under && underlay.direct_x &&
+                              y >= underlay.under->bounds.y1 &&
+                              y < underlay.under->bounds.y2;
+    const std::uint8_t* under_px =
+        direct_under ? PixelConstPtr(*underlay.under, ax1, y) : nullptr;
+    const std::ptrdiff_t under_step = underlay.under_pixel_bytes;
+    const PixelDepth under_depth =
+        direct_under ? underlay.under->depth : PixelDepth::kFloat;
+    const AlphaMode under_alpha =
+        direct_under ? underlay.under->alpha_mode : AlphaMode::kPremultiplied;
+    const bool under_unit_weight = underlay.weight == 1.0f;
+
+    PaperNoiseCache noise_cache;
+    std::uint8_t* out_px =
+        row_out + static_cast<std::ptrdiff_t>(ax1 - x_begin) * out_pixel_bytes;
+    for (int x = ax1; x < ax2;
+         ++x, out_px += out_pixel_bytes, under_px += under_step) {
       const float px_out = static_cast<float>(x) + 0.5f;
       RgbaColor fg;
       if (row_paper && px_out >= paper_box.x1 && px_out <= paper_box.x2) {
         float lx = 0.0f;
         float ly = 0.0f;
         packet.ToLocal(px_out, py_out, &lx, &ly);
-        fg = ScalePremult(EvalFoldStack(ctx, layout.count - 1, lx, ly, false,
-                                        1.0f, sample_active),
+        fg = ScalePremult(EvalFoldStack(ctx, &noise_cache, layout.count - 1, lx,
+                                        ly, false, 1.0f, sample_active),
                           layout.alpha);
         // The underlay and shadow would add < 0.1%; skip them.
         if (fg.a >= 0.999f) {
@@ -3529,7 +4544,14 @@ void RenderTransitionRows(
           continue;
         }
       }
-      RgbaColor bg = underlay.At(x, y);
+      RgbaColor bg;
+      if (direct_under) {
+        const RgbaColor raw_bg =
+            ReadPixelPtr(under_px, under_depth, under_alpha);
+        bg = under_unit_weight ? raw_bg : ScalePremult(raw_bg, underlay.weight);
+      } else {
+        bg = underlay.At(x, y);
+      }
       float sh_a = 0.0f;
       if (row_shadow && px_out >= shadow_box.x1 && px_out <= shadow_box.x2) {
         float slx = 0.0f;

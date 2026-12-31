@@ -1018,5 +1018,122 @@ TEST(RenderCutoutFrameTest, InvalidOutputIsANoOp) {
       std::all_of(out.begin(), out.end(), [](float v) { return v == -5.0f; }));
 }
 
+TEST(RenderCutoutFrameTest, EmptyAndFullFrameMatteFastPathsStayConsistent) {
+  // Completely transparent source takes the empty-matte clear fast path.
+  const FloatImage empty(kCanvasW, kCanvasH);
+  std::vector<float> out_empty = MakeOutput(-1.0f);
+  CutoutParams cp;
+  cp.current_time = 12.0;
+  RenderCutoutFrame(
+      cp, empty.View(),
+      MakeView(out_empty.data(), kCanvasW, kCanvasH, PixelDepth::kFloat,
+               AlphaMode::kPremultiplied, false),
+      kCanvas, kCanvas, SerialRows);
+  EXPECT_TRUE(std::all_of(out_empty.begin(), out_empty.end(),
+                          [](float v) { return v == 0.0f; }));
+
+  // Full-frame opaque subject at media_scale = 1.0 touches all SDF borders;
+  // shrinking and rotating the master transform must still render cleanly and
+  // match a partial render window.
+  const FloatImage full_src = MakeVideoFrame(kCanvasW, kCanvasH, 0.3f);
+  cp.media_scale = 1.0f;
+  cp.master_scale = 0.65f;
+  cp.master_angle_deg = 22.0f;
+  std::vector<float> full_out = MakeOutput(0.0f);
+  RenderCutoutFrame(
+      cp, full_src.View(AlphaMode::kOpaque),
+      MakeView(full_out.data(), kCanvasW, kCanvasH, PixelDepth::kFloat,
+               AlphaMode::kPremultiplied, false),
+      kCanvas, kCanvas, SerialRows);
+  ASSERT_NO_FATAL_FAILURE(ExpectSanePremultiplied(full_out));
+  const PixelRect window{20, 12, 130, 74};
+  std::vector<float> tile = MakeOutput(-2.0f);
+  RenderCutoutFrame(
+      cp, full_src.View(AlphaMode::kOpaque),
+      MakeView(tile.data(), kCanvasW, kCanvasH, PixelDepth::kFloat,
+               AlphaMode::kPremultiplied, false),
+      kCanvas, window, ReverseRows);
+  for (int y = window.y1; y < window.y2; ++y) {
+    for (int x = window.x1; x < window.x2; ++x) {
+      const std::size_t i = (static_cast<std::size_t>(y) * kCanvasW + x) * 4;
+      for (int c = 0; c < 4; ++c) {
+        ASSERT_EQ(tile[i + c], full_out[i + c])
+            << "(" << x << ", " << y << ") ch " << c;
+      }
+    }
+  }
+}
+
+TEST(RenderCutoutFrameTest, ChromaKeyAllBalanceModesExtractSubject) {
+  // Red disc on a solid green screen.
+  FloatImage gs(kCanvasW, kCanvasH);
+  for (int y = 0; y < kCanvasH; ++y) {
+    for (int x = 0; x < kCanvasW; ++x) {
+      const bool inside =
+          std::hypot(x + 0.5f - kCanvasW * 0.5f, y + 0.5f - kCanvasH * 0.5f) <
+          kCanvasH * 0.28f;
+      if (inside) {
+        gs.Set(x, y, 0.85f, 0.20f, 0.15f, 1.0f);
+      } else {
+        gs.Set(x, y, 0.02f, 0.95f, 0.05f, 1.0f);
+      }
+    }
+  }
+  for (float balance : {0.0f, 0.5f, 1.0f}) {
+    SCOPED_TRACE("key_balance=" + std::to_string(balance));
+    CutoutParams cp;
+    cp.enable_chroma_key = true;
+    cp.key_balance = balance;
+    cp.media_scale = 1.0f;
+    cp.enable_stop_motion = false;
+    std::vector<float> out = MakeOutput(0.0f);
+    RenderCutoutFrame(
+        cp, gs.View(AlphaMode::kOpaque),
+        MakeView(out.data(), kCanvasW, kCanvasH, PixelDepth::kFloat,
+                 AlphaMode::kPremultiplied, false),
+        kCanvas, kCanvas, SerialRows);
+    ASSERT_NO_FATAL_FAILURE(ExpectSanePremultiplied(out));
+    const std::size_t center =
+        (static_cast<std::size_t>(kCanvasH / 2) * kCanvasW + kCanvasW / 2) * 4;
+    EXPECT_GT(out[center + 3], 0.99f);
+    EXPECT_LT(out[3], 0.01f);  // Top-left green background keyed out.
+  }
+}
+
+TEST(RenderPaperFoldTransitionTest, AllPatternsMatchPartialRenderWindow) {
+  const FloatImage from = MakeVideoFrame(kCanvasW, kCanvasH, 0.2f);
+  const FloatImage to = MakeVideoFrame(kCanvasW, kCanvasH, 0.8f);
+  const PixelRect window{25, 17, 133, 73};
+  for (int pat = 0; pat < 4; ++pat) {
+    SCOPED_TRACE("pattern=" + std::to_string(pat));
+    PaperFoldTransitionParams params;
+    params.fold_pattern = pat;
+    params.fold_stages = 5;
+    params.progress = 0.42f;
+    std::vector<float> full = MakeOutput(0.0f);
+    RenderPaperFoldTransition(
+        params, from.View(AlphaMode::kOpaque), to.View(AlphaMode::kOpaque),
+        MakeView(full.data(), kCanvasW, kCanvasH, PixelDepth::kFloat,
+                 AlphaMode::kPremultiplied, false),
+        kCanvas, kCanvas, SerialRows);
+    ASSERT_NO_FATAL_FAILURE(ExpectSanePremultiplied(full));
+    std::vector<float> tile = MakeOutput(-4.0f);
+    RenderPaperFoldTransition(
+        params, from.View(AlphaMode::kOpaque), to.View(AlphaMode::kOpaque),
+        MakeView(tile.data(), kCanvasW, kCanvasH, PixelDepth::kFloat,
+                 AlphaMode::kPremultiplied, false),
+        kCanvas, window, ReverseRows);
+    for (int y = window.y1; y < window.y2; ++y) {
+      for (int x = window.x1; x < window.x2; ++x) {
+        const std::size_t i = (static_cast<std::size_t>(y) * kCanvasW + x) * 4;
+        for (int c = 0; c < 4; ++c) {
+          ASSERT_EQ(tile[i + c], full[i + c])
+              << "(" << x << ", " << y << ") ch " << c;
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace papercraft
