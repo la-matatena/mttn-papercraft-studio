@@ -151,21 +151,26 @@ El archivo validado `MTTN_PaperCraft_Studio.drfx` se incluye para quienes prefie
 
 ## Optimizar la fluidez de reproducción y renderizado
 
-La versión 3.1 renderiza **Paper Cutout FX** alrededor de un 30 % más rápido que la 3.0.0 y produce exactamente la misma imagen, píxel por píxel. Tiempos por fotograma medidos en un Mac con Apple M4 Pro (14 núcleos):
+El motor OpenFX actual renderiza entre **1.7× y 4.0× más rápido** que la versión 3.1.0 (entre un 39 % y un 75 % menos tiempo por fotograma) y produce exactamente la misma imagen, bit a bit. Tiempos por fotograma medidos en un Mac con Apple M4 Pro (14 núcleos y modo limitado a 4 hilos):
 
-| Escenario | 3.0.0 | 3.1 |
-| :--- | ---: | ---: |
-| 1080p, recorte en reposo | 9.8 ms | 7.0 ms |
-| 1080p, pantalla verde sin borde | 9.0 ms | 6.8 ms |
-| 2160p (UHD), recorte en reposo | 27.1 ms | 19.1 ms |
+| Escenario | 3.1.0 (14 hilos) | Actual (14 hilos) | Actual (4 hilos) |
+| :--- | ---: | ---: | ---: |
+| **Paper Cutout FX** — 1080p, logo transparente (PNG) | 5.7 ms | **1.4 ms** (−75 %) | 3.1 ms |
+| **Paper Cutout FX** — 1080p, pantalla verde (con borde) | 6.8 ms | **3.0 ms** (−56 %) | 6.5 ms |
+| **Paper Cutout FX** — 1080p, recorte a cuadro completo | 10.5 ms | **6.0 ms** (−43 %) | 13.5 ms |
+| **Paper Cutout FX** — 2160p (UHD), recorte a cuadro completo | 34.0 ms | **17.5 ms** (−48 %) | 45.6 ms |
+| **Paper Fold & Unfold** — 1080p, logo / pre-recorte | 6.0–6.8 ms | **3.1–3.7 ms** (−47 %) | 6.3–7.8 ms |
+| **Paper Fold & Unfold** — 1080p, video completo (promedio / pico) | 10.1 / 14.7 ms | **6.1 / 7.7 ms** (−48 %) | 16.2 / 20.3 ms |
+| **Paper Fold & Unfold** — 2160p (UHD), video completo (pico) | 53.4 ms | **28.8 ms** (−46 %) | 74.3 ms |
 
-**Paper Fold & Unfold** tarda de media unos 11 ms por fotograma 1080p en ese mismo Mac (15 ms en el fotograma más pesado) y unos 27 ms con solo 4 hilos.
+### Cómo activar Render Cache Smart al editar
 
-Para mantener la reproducción fluida en proyectos pesados:
+El plugin corre 100 % en CPU (0 MB de VRAM), así que no satura GPUs con poca memoria. En 1080p con logos o pantalla verde suele reproducirse en tiempo real; para líneas de tiempo **4K**, múltiples capas o equipos más modestos (como un **iMac 2017** con 4 núcleos Intel):
 
-- Cambia **Playback** > **Render Cache** a **Smart** o **User** una vez que hayas ajustado los parámetros del recorte o de la transición.
-- Reduce temporalmente **Playback** > **Timeline Proxy Resolution** a **Half** o **Quarter** al ajustar los tiempos de las animaciones stop-motion.
-- En equipos más modestos, como un iMac 2017, usa **Render Cache** para reproducir la transición en tiempo real.
+1. **Activa Render Cache Smart:** en la barra superior de DaVinci Resolve, entra en **Playback** > **Render Cache** > **Smart**.
+2. **Espera la barra azul:** sobre los clips y transiciones con efectos aparecerá una línea fina **roja** en la línea de tiempo; cuando cambie a **azul**, Resolve habrá terminado de cachearlos en segundo plano y se reproducirán en tiempo real.
+3. *(Opcional)* **Acelera el inicio del cacheo:** abre **Project Settings** (icono de engranaje abajo a la derecha) > **Master Settings** > **Optimized Media and Render Cache** y cambia **Enable background caching after** a `1` o `2` segundos (y usa `ProRes 422 LT` o `DNxHR SQ` como formato para ahorrar espacio en disco).
+4. **Si editas en 4K o ajustas ritmos stop-motion:** baja temporalmente **Playback** > **Timeline Proxy Resolution** a **Half** o **Quarter**. Al exportar en la página **Deliver**, Resolve renderizará automáticamente a la resolución original.
 
 ## Compilación y verificación desde el código fuente
 

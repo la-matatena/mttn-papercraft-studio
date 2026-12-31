@@ -262,11 +262,14 @@ All four WAV files in `Paper_SFX/` are real microphone recordings standardized t
 
 ## Improve timeline playback performance
 
-For smooth 4K timeline playback on CPU OpenFX tracks:
+The OpenFX engine runs 100% on the CPU (0 MB of VRAM) and renders **1.7× to 4.0× faster** than 3.1.0 with bit-identical output (on an Apple M4 Pro Mac: ~1.4 ms for a 1080p transparent PNG cutout, ~3.0 ms for 1080p green screen with border, ~6.0 ms for a full-frame 1080p cutout, and ~6.1 ms average / ~7.7 ms peak for 1080p **Paper Fold & Unfold**; ~16.2 ms average on four threads).
 
-- Turn on **Playback** > **Render Cache** > **Smart** or **User** after locking in cutout or transition parameters.
-- Lower **Playback** > **Timeline Proxy Resolution** to **Half** or **Quarter** while timing animation beats.
-- **Paper Cutout FX** renders about 30% faster in 3.1.0 than in 3.0.0 (~7.0 ms at 1080p at rest on an Apple M4 Pro Mac), and **Paper Fold & Unfold** averages about 11 ms per 1080p frame on the same Mac (~27 ms on four threads). Modest machines, such as a 2017 iMac, benefit from **Render Cache** for real-time playback.
+For smooth playback on **4K** timelines, stacked layers, or modest machines such as a **2017 iMac**:
+
+1. **Enable Smart Render Cache**: In DaVinci Resolve's top menu bar, select **Playback** > **Render Cache** > **Smart**.
+2. **Wait for the blue cache bar**: A thin **red** bar appears above clips and transitions that need caching; once it turns **blue**, Resolve plays them back in real time.
+3. *(Optional)* **Start background caching sooner**: Open **Project Settings** (gear icon at bottom right) > **Master Settings** > **Optimized Media and Render Cache**, lower **Enable background caching after** to `1` or `2` seconds, and set the cache format to `ProRes 422 LT` or `DNxHR SQ` to save disk space.
+4. **Use proxy playback on 4K timelines**: Temporarily lower **Playback** > **Timeline Proxy Resolution** to **Half** or **Quarter** while timing stop-motion beats. Exports on the **Deliver** page automatically render at full resolution.
 
 ## Troubleshoot common issues
 

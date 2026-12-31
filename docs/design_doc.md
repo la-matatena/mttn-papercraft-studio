@@ -104,31 +104,35 @@ Each rendered frame of **Paper Cutout FX** flows sequentially from timing quanti
 flowchart TD
   A["Step 1: Stop-Motion State (Hold Stepping, Jitter, Edge Boil)"] --> D["Step 2: BuildSubjectSignedDistanceField (When Border, Shadow, or Choke Active)"]
   D --> E["Step 3: Scanline Render Loop (Inverse Map & Paper Shading)"]
-  E --> F["MapOutputToPaperCanonical (Inverse Master Transform, Flips, Jitter)"]
-  F --> G["Sample SDF Collar + Narrow-Band TearEdgeNoise"]
-  G --> H["Eval Grain/Crease Shading + Drop Shadow"]
+  E --> F["CutoutOutputBoxForRadius + Hoisted Inverse Master Transform"]
+  F --> G["Sample SDF Collar + Narrow-Band EvalTearNoiseCached"]
+  G --> H["Eval Cached Grain/Crease Shading + Drop Shadow"]
   H --> I["Porter-Duff CompositeOver & WritePixel"]
 ```
 
 ### Chroma key extraction and subject framing
 
-If `source_mode` selects the built-in paper sticker or the source clip is unavailable, the `EvaluateSubjectAtCanonicalPx` function procedurally draws an anti-aliased layered craft badge. Otherwise, it transforms canonical output coordinates inversely using frame-constant subject scale, rotation, and offset values in `SubjectTransform` and samples the source image through the `EffectiveRod` mapping. When chroma keying is active, the `ApplyChromaKey` function computes a color-difference matte against `key_color`, suppresses green or blue color spill on the keyed pixels, and scales edge opacity smoothly.
+If `source_mode` selects the built-in paper sticker or the source clip is unavailable, the `EvaluateSubjectAtCanonicalPx` function procedurally draws an anti-aliased layered craft badge. Otherwise, it transforms canonical output coordinates inversely using frame-constant subject scale, rotation, and offset values in `SubjectTransform` and samples the source image through the `EffectiveRod` mapping using a per-frame specialized `SampleBilinearTyped<PixelDepth, AlphaMode>` sampler. When chroma keying is active, `ApplyChromaKeyFast` computes a color-difference matte against `key_color` (using precomputed `ChromaKeyParams`), suppresses green or blue color spill on the keyed pixels, and scales edge opacity smoothly.
 
 ### Linear-time 2D Euclidean signed distance field
 
-To generate an organic torn cardstock collar around arbitrary keyed shapes, `BuildSubjectSignedDistanceField` constructs a signed Euclidean distance field on a dynamically scaled coarse grid bounded by `kMaxSdfDim = 960` columns (and a minimum `540`-row target stride before clamping). After evaluating the subject matte in parallel across coarse rows, `DistanceTransform2D` computes an exact squared Euclidean distance transform in `O(W * H)` linear time. Because the input mask is binary, the column pass reduces to the distance to the nearest feature cell in each column and runs as two cache-friendly linear sweeps over blocks of columns. The row pass runs the Felzenszwalb-Huttenlocher parabolic lower-envelope transform with exact 64-bit integer intersections instead of a float division per step. Both passes produce bit-identical values to the classic float implementation:
+To generate an organic torn cardstock collar around arbitrary keyed shapes, `BuildSubjectSignedDistanceField` constructs a signed Euclidean distance field on a dynamically scaled coarse grid bounded by `kMaxSdfDim = 960` columns (and a minimum `540`-row target stride before clamping) in three fused parallel passes:
+
+1. **Matte threshold pass**: evaluates the subject matte in parallel across coarse rows into a compact 1-byte mask (reading only the alpha channel when no chroma key or shadow detection is active, and using `EvaluateChromaKeyAlpha` without spill suppression when chroma keying is active), while recording the tight inside-cell bounding box and early-exiting on completely empty or full mattes.
+2. **Dual-class column pass**: sweeps 16-column blocks in parallel using an L1-resident `int16_t` stack buffer to find each cell's vertical distance to the nearest opposite-class cell in one pass (`DistanceTransform2D` uses the same 16-column L1-resident sweep for unit-tested standalone transforms).
+3. **Fused row pass**: runs `DistanceTransform1D` (the Felzenszwalb-Huttenlocher parabolic lower-envelope transform with exact 64-bit integer intersections) for both outer and inner squared distances in L1 stack buffers and writes the final signed pixel distances directly. All passes produce bit-identical values to the classic two-pass float implementation:
 
 $$D(p) = \min_{q} \left( (p - q)^2 + f(q) \right)$$
 
 Subtracting the inner distance field from the outer distance field and multiplying by the grid stride produces sub-pixel bilinear distance estimates in canonical canvas pixels through `CoarseSignedDistanceField::SamplePx`. Positive or negative `edge_choke_px` offsets shift the effective matte boundary prior to border width evaluation.
 
-### Inverse cutout transform
+### Inverse cutout transform and output bounds pruning
 
-For each pixel inside `render_window`, `MapOutputToPaperCanonical` applies the inverse master cutout transform (position, scale, and rotation), the inverse flip axes, and the per-step stop-motion jitter to find the canonical paper coordinate to shade. The offset drop shadow pixel (`px_out - sh_dx_px`, `py_out - sh_dy_px`) is looked up through the same inverse mapping.
+For each scanline inside `render_window`, `RenderCutoutFlat` hoists the frame-constant and row-constant terms of the inverse master cutout transform (position, scale, rotation, flip axes, and per-step stop-motion jitter) to find the canonical paper coordinate to shade, and computes the offset drop shadow pixel (`px_out - sh_dx_px`, `py_out - sh_dy_px`) through the same inverse mapping. When the matte does not touch the SDF grid borders, `CutoutOutputBoxForRadius` projects conservative output boxes for the cutout and drop shadow so empty rows and margins clear directly via `std::memset`.
 
-### Narrow-band torn edge noise and paper textures
+### Narrow-band torn edge noise and scanline-cached paper textures
 
-The `TearEdgeNoise` function evaluates multi-octave periodic value noise around the subject perimeter. Because border roughness (`tear_amp_px`) influences alpha only close to the nominal cardstock rim (`base_edge_dist = dist_px - border_px`), the renderer skips `TearEdgeNoise` completely whenever `abs(base_edge_dist)` exceeds `tear_amp_px + 3.1f`. The subject matte is evaluated first so opaque interior pixels (when `media_texture_overlay` is zero) and borderless untextured cutouts skip `PaperFiberGrain` and `PaperCreaseField`; otherwise cardstock fiber grain and fold crease shading are combined with foreground ink (`media_texture_overlay`) and composited over the drop shadow using `CompositeOver`.
+`EvalTearNoiseCached`, `EvalFiberGrainCached`, and `EvalCreaseFieldCached` evaluate multi-octave value noise using a per-scanline `PaperNoiseCache` (`CachedValueNoise`), which stores each octave's current lattice cell origin and corner spans in floating-point registers so consecutive pixels inside the same cell skip both `Hash2D` and `std::floor` while remaining bit-identical to uncached evaluation. Because border roughness (`tear_amp_px`) influences alpha only close to the nominal cardstock rim (`base_edge_dist = dist_px - border_px`), the renderer skips torn-edge noise completely whenever `abs(base_edge_dist)` exceeds `tear_amp_px + 3.1f`. The subject matte is evaluated first so opaque interior pixels (when `media_texture_overlay` is zero) and borderless untextured cutouts skip grain and crease shading; otherwise cardstock fiber grain and fold crease shading are combined with foreground ink (`media_texture_overlay`) and composited over the drop shadow using `CompositeOver`.
 
 ### Stop-motion stepping
 
@@ -167,7 +171,7 @@ Visible faces get precomputed per-hinge Lambert shading (`ConfigureFoldLight`) f
 
 ### Bounds pruning
 
-Without help, every folded-over hinge doubles the layers a pixel may see, and pixels far from a small packet still walk the whole hinge stack. Before the pixel loop, `FoldSheetBounds` folds the sheet's bounding rectangle forward through the hinges as convex polygons: each fold clips the pieces at the hinge and replaces the flap part with a box around its folded image, widened for the perspective stretch of either face. The bounds after each fold let `EvalFoldStack` and `EvalFoldCoverage` return early wherever no paper can be, and the final pieces, mapped to the canvas via `BoundsOfPieces`, give boxes outside of which `RenderPaperFoldTransition` skips stack/shadow evaluation altogether. The bounds are conservative (grown by the collar, the torn edge, shadow softness, and the coarse matte's slack), so the output is bit-identical to the unpruned renderer.
+Without help, every folded-over hinge doubles the layers a pixel may see, and pixels far from a small packet still walk the whole hinge stack. Before the pixel loop, `FoldSheetBounds` folds the sheet's bounding rectangle forward through the hinges as convex polygons: each fold clips the pieces at the hinge and replaces the flap part with a box around its folded image, widened for the perspective stretch of either face. It records both the union bounds after each fold (`stack_bounds` and `coverage_bounds`) and each hinge's folded flap bounds alone (`folded_flap_bounds` and `folded_cov_flap_bounds`), letting `EvalFoldStack` and `EvalFoldCoverage` skip flap recursion—and advance iteratively without recursive calls—on stationary-sheet pixels that no flap or flap shadow reaches. The final pieces, mapped to the canvas via `BoundsOfPieces`, give boxes outside of which `RenderTransitionRows` streams the underlay directly across both full rows and left/right row margins. The bounds are conservative (grown by the collar, the torn edge, shadow softness, and the coarse matte's slack), so the output is bit-identical to the unpruned renderer.
 
 ### Seamless transition endpoints and pre-cutout handoff
 

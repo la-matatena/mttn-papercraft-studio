@@ -151,21 +151,26 @@ The validated `MTTN_PaperCraft_Studio.drfx` archive remains included for Fusion-
 
 ## Improve timeline playback and renders
 
-Version 3.1 renders **Paper Cutout FX** about 30% faster than 3.0.0 and produces exactly the same image, pixel for pixel. Per-frame times measured on an Apple M4 Pro Mac (14 cores):
+The current OpenFX engine renders **1.7× to 4.0× faster** than version 3.1.0 (39% to 75% less time per frame) while producing the exact same image, bit for bit. Per-frame times measured on an Apple M4 Pro Mac (14 cores and capped at 4 threads):
 
-| Scenario | 3.0.0 | 3.1 |
-| :--- | ---: | ---: |
-| 1080p, cutout at rest | 9.8 ms | 7.0 ms |
-| 1080p, green screen without border | 9.0 ms | 6.8 ms |
-| 2160p (UHD), cutout at rest | 27.1 ms | 19.1 ms |
+| Scenario | 3.1.0 (14 threads) | Current (14 threads) | Current (4 threads) |
+| :--- | ---: | ---: | ---: |
+| **Paper Cutout FX** — 1080p, transparent logo (PNG) | 5.7 ms | **1.4 ms** (−75%) | 3.1 ms |
+| **Paper Cutout FX** — 1080p, green screen (with border) | 6.8 ms | **3.0 ms** (−56%) | 6.5 ms |
+| **Paper Cutout FX** — 1080p, full-frame cutout | 10.5 ms | **6.0 ms** (−43%) | 13.5 ms |
+| **Paper Cutout FX** — 2160p (UHD), full-frame cutout | 34.0 ms | **17.5 ms** (−48%) | 45.6 ms |
+| **Paper Fold & Unfold** — 1080p, logo / pre-cutout | 6.0–6.8 ms | **3.1–3.7 ms** (−47%) | 6.3–7.8 ms |
+| **Paper Fold & Unfold** — 1080p, full-frame video (avg / peak) | 10.1 / 14.7 ms | **6.1 / 7.7 ms** (−48%) | 16.2 / 20.3 ms |
+| **Paper Fold & Unfold** — 2160p (UHD), full-frame video (peak) | 53.4 ms | **28.8 ms** (−46%) | 74.3 ms |
 
-**Paper Fold & Unfold** takes about 11 ms per 1080p frame on average on the same Mac (15 ms on its heaviest frame) and about 27 ms on only 4 threads.
+### How to enable Render Cache Smart while editing
 
-To keep playback smooth in heavy projects:
+The plugin runs 100% on the CPU (0 MB of VRAM), so it never crowds GPUs with limited video memory. At 1080p, logos and green-screen cutouts generally play back in real time; for **4K** timelines, stacked layers, or modest machines (such as a **2017 iMac** with 4 Intel cores):
 
-- Set **Playback** > **Render Cache** to **Smart** or **User** after finalizing your cutout or transition parameters.
-- Lower **Playback** > **Timeline Proxy Resolution** to **Half** or **Quarter** when timing stop-motion animations.
-- On modest machines such as a 2017 iMac, use **Render Cache** to play the transition back in real time.
+1. **Enable Render Cache Smart:** in DaVinci Resolve's top menu bar, choose **Playback** > **Render Cache** > **Smart**.
+2. **Wait for the blue bar:** a thin **red** bar appears above clips and transitions with effects on the timeline; once it turns **blue**, Resolve has cached them in the background and they play back smoothly in real time.
+3. *(Optional)* **Start background caching sooner:** open **Project Settings** (gear icon at bottom right) > **Master Settings** > **Optimized Media and Render Cache**, set **Enable background caching after** to `1` or `2` seconds, and choose `ProRes 422 LT` or `DNxHR SQ` as the cache format to save disk space.
+4. **When editing 4K or timing stop-motion beats:** temporarily lower **Playback** > **Timeline Proxy Resolution** to **Half** or **Quarter**. Final exports on the **Deliver** page automatically render at full resolution.
 
 ## Build & verify from source
 
